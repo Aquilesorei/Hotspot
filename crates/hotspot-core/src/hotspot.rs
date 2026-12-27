@@ -896,7 +896,7 @@ impl<B: NetworkBackend> Hotspot<B> {
             self.forwarding = Forwarding::Ok;
         }
         if self.rules_stale || !self.backend.nft_nat_present() {
-            eprintln!("warning: nft table {NAT_TABLE} is gone or incomplete, reinstalling");
+            eprintln!("warning: an nft table {NAT_TABLE} is gone or incomplete, reinstalling");
             warn(self.install_rules());
         }
         match self.backend.nft_usage() {

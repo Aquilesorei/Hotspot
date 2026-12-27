@@ -36,6 +36,8 @@ pub(crate) const AP_IFACE: &str = "ap0";
 pub(crate) const FIREWALLD_ZONE: &str = "trusted";
 pub(crate) const NAT_TABLE: &str = "hsnat";
 pub(crate) const FWD_CHAIN: &str = "clients";
+/// In our `ip6` table.
+pub(crate) const IPV6_CHAIN: &str = "block";
 pub(crate) const INPUT_CHAIN: &str = "host_input";
 pub(crate) const CUT_IFACES_SET: &str = "cut_ifaces";
 pub(crate) const CUT_MACS_SET: &str = "cut_macs";

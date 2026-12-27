@@ -15,7 +15,7 @@ use crate::models::{normalize_mac, DnsmasqArgs, PhyCaps, UplinkInfo, WifiAdapter
 use crate::parse;
 use crate::portal_http::{PageInfo, PortalRequest, PortalServer};
 use crate::constants::{PORTAL_HOSTNAME, 
-    bin, AP_IFACE, ARP_TABLE, CUT_IFACES_SET, CUT_MACS_SET, TRUSTED_MACS_SET, PORTAL_ALLOWED_SET, PORTAL_CHAIN, USAGE_DOWN_SET, USAGE_UP_SET, FWD_CHAIN, INPUT_CHAIN, IP_FORWARD, KILL_POLL, KILL_TIMEOUT, NAT_TABLE,
+    bin, AP_IFACE, ARP_TABLE, CUT_IFACES_SET, CUT_MACS_SET, TRUSTED_MACS_SET, PORTAL_ALLOWED_SET, PORTAL_CHAIN, USAGE_DOWN_SET, USAGE_UP_SET, FWD_CHAIN, INPUT_CHAIN, IPV6_CHAIN, IP_FORWARD, KILL_POLL, KILL_TIMEOUT, NAT_TABLE,
     DNSMASQ_USER, NM_ACTIVATED, NM_UNMANAGED_CONF_PATH,
 };
 use crate::runner::{command, run, run_ok, run_unit, run_with_input, succeeds};
@@ -55,14 +55,28 @@ fn install_unmanaged_conf(conf_path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// `delete` fails on a missing table and would cancel everything else, hence the `add`.
+fn nft_remove_script() -> String {
+    ["ip", "ip6"].map(|family| format!("add table {family} {NAT_TABLE}\ndelete table {family} {NAT_TABLE}\n")).concat()
+}
+
+/// `tables`: output of `nft list tables`. nft can't list tables of two families in one command.
+fn has_our_tables(tables: &str) -> bool {
+    ["ip", "ip6"].iter().all(|family| tables.lines().any(|l| l == format!("table {family} {NAT_TABLE}")))
+}
+
 /// Input for `nft -f`, which applies all of it or nothing.
 fn nft_script(rules: &NftRules) -> String {
     let uplink = &rules.uplink;
-    let mut script = String::new();
+    let mut script = nft_remove_script();
     let mut add = |line: String| script.push_str(&(line + "\n"));
-    // `delete` fails on a missing table, and would cancel everything else
-    add(format!("add table ip {NAT_TABLE}"));
-    add(format!("delete table ip {NAT_TABLE}"));
+
+    // disable_ipv6 on ap0 can be turned back on, and the `trusted` zone would then let IPv6 in.
+    // Prerouting comes before both input and forward.
+    add(format!("add table ip6 {NAT_TABLE}"));
+    add(format!("add chain ip6 {NAT_TABLE} {IPV6_CHAIN} {{ type filter hook prerouting priority -300; }}"));
+    add(format!("add rule ip6 {NAT_TABLE} {IPV6_CHAIN} iifname {AP_IFACE} drop"));
+
     add(format!("add table ip {NAT_TABLE}"));
 
     add(format!("add chain ip {NAT_TABLE} post {{ type nat hook postrouting priority 100; }}"));
@@ -245,8 +259,7 @@ impl NetworkBackend for SystemBackend {
         let _ = run(bin::IW, &["dev", ap, "del"]);
         run_unit(bin::IW, &["dev", base, "interface", "add", ap, "type", "__ap"])
             .map_err(|e| HotspotError::ApIfaceCreateFailed(e.to_string()))?;
-        // before link up, so no link-local address appears: our nft filters are IPv4 only
-        // and IPv6 would reach the host through the `trusted` zone
+        // before link up, so no link-local address appears; our ip6 table is only installed later
         Ok(fs::write(format!("/proc/sys/net/ipv6/conf/{ap}/disable_ipv6"), "1\n")?)
     }
 
@@ -294,7 +307,7 @@ impl NetworkBackend for SystemBackend {
     }
 
     fn nft_remove_nat(&self) -> Result<()> {
-        fw_run(bin::NFT, &["delete", "table", "ip", NAT_TABLE])
+        run_with_input(bin::NFT, &["-f", "-"], &nft_remove_script()).map_err(|e| HotspotError::firewall(bin::NFT, e))
     }
 
     fn nft_cut_iface(&self, iface: &str, cut: bool) -> Result<()> {
@@ -322,7 +335,7 @@ impl NetworkBackend for SystemBackend {
     }
 
     fn nft_nat_present(&self) -> bool {
-        succeeds(bin::NFT, &["list", "table", "ip", NAT_TABLE])
+        run_ok(bin::NFT, &["list", "tables"]).is_ok_and(|o| has_our_tables(&o.stdout))
     }
 
     fn nft_usage(&self) -> Result<HashMap<String, (u64, u64)>> {
@@ -449,6 +462,29 @@ mod tests {
 
         let server = Some("192.168.12.1:8080".parse().unwrap());
         assert!(!script(Some(PortalRules { allowed: vec![], server })).contains("trusted"));
+    }
+
+    #[test]
+    fn ipv6_from_devices_is_dropped_even_when_trusted() {
+        let server = Some("192.168.12.1:8080".parse().unwrap());
+        for script in [script(None), script(Some(PortalRules { allowed: vec!["00:00:5e:00:53:01".into()], server }))] {
+            let ipv6: Vec<&str> = script.lines().filter(|l| l.contains(" ip6 ")).collect();
+            assert_eq!(
+                ipv6,
+                [
+                    "add table ip6 hsnat",
+                    "delete table ip6 hsnat",
+                    "add table ip6 hsnat",
+                    "add chain ip6 hsnat block { type filter hook prerouting priority -300; }",
+                    "add rule ip6 hsnat block iifname ap0 drop",
+                ]
+            );
+        }
+        assert!(has_our_tables("table ip nat\ntable ip6 hsnat\ntable ip hsnat\n"));
+        for family in ["ip", "ip6"] {
+            assert!(!has_our_tables(&format!("table inet firewalld\ntable {family} hsnat\n")));
+            assert!(nft_remove_script().contains(&format!("add table {family} hsnat\ndelete table {family} hsnat\n")));
+        }
     }
 
     #[test]

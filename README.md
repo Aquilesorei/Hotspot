@@ -102,6 +102,7 @@ a leading apostrophe (`'+919876543210`), so that a spreadsheet shows them as tex
 - **Internet**: yes, through the upstream Wi-Fi. On a portal network, only after entering a coupon.
 - **This computer**: only DHCP, DNS, ping and the portal page, unless you give a device access (see below).
 - **Containers and virtual machines** on this computer: no, even on ports published by Docker.
+- **IPv6**: none, neither to this computer nor to the internet, even for a device you give access.
 - **Each other**: yes on a standard network, no on a portal network.
 - **The upstream private network** (its router, other machines on it): yes, like internet access.
 

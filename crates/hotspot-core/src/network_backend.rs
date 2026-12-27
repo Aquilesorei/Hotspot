@@ -54,8 +54,9 @@ pub trait NetworkBackend {
     fn firewalld_add_iface(&self, zone: &str, iface: &str) -> Result<()>;
     fn firewalld_remove_iface(&self, zone: &str, iface: &str) -> Result<()>;
     fn firewalld_zone_of(&self, iface: &str) -> Option<String>;
-    /// Replaces our whole table in one transaction: all the rules, or the previous table.
+    /// Replaces our IPv4 and IPv6 tables in one transaction: all the rules, or the previous tables.
     fn nft_install(&self, rules: &NftRules) -> Result<()>;
+    /// Removes both tables, even if one is already gone.
     fn nft_remove_nat(&self) -> Result<()>;
     /// Drops forwarded traffic coming from `iface` (every client).
     fn nft_cut_iface(&self, iface: &str, cut: bool) -> Result<()>;
@@ -63,6 +64,7 @@ pub trait NetworkBackend {
     fn nft_cut_mac(&self, mac: &str, cut: bool) -> Result<()>;
     /// `mac` must be normalized. Fails on portal networks, which don't have this set.
     fn nft_trust_mac(&self, mac: &str, trust: bool) -> Result<()>;
+    /// `false` if either table is missing.
     fn nft_nat_present(&self) -> bool;
     /// `mac` must be normalized.
     fn nft_portal_allow(&self, mac: &str, allow: bool) -> Result<()>;
