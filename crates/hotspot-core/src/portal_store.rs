@@ -351,8 +351,9 @@ impl PortalStore {
     }
 
     /// Advances time by `elapsed` seconds: connected-mode coupons spend it if one of their devices
-    /// is in `connected`. Ends sessions whose coupon ran out, and forgets sessions (with their
-    /// names and phone numbers) and spent coupons `PORTAL_PURGE_AFTER_SECS` after they ended.
+    /// is in `connected`. Ends sessions whose coupon ran out. Forgets sessions (with their names and
+    /// phone numbers) `PORTAL_PURGE_AFTER_SECS` after the device was last seen, even if the coupon
+    /// still has time: the guest can sign in again with it. Spent coupons go the same way.
     /// Returns the MACs whose session just ended.
     pub fn tick(&mut self, now: u64, elapsed: u64, connected: &HashSet<String>) -> Vec<String> {
         let present: HashSet<&str> = self
@@ -378,7 +379,7 @@ impl PortalStore {
             }
         }
         let old = |at: u64| now.saturating_sub(at) >= PORTAL_PURGE_AFTER_SECS;
-        self.sessions.retain(|s| !s.ended.is_some_and(old));
+        self.sessions.retain(|s| !old(s.last_seen.unwrap_or(s.started)));
         let in_use: HashSet<String> = self.sessions.iter().map(|s| s.coupon.clone()).collect();
         self.coupons.retain(|c| {
             let spent = c.revoked || remaining.get(&c.code).is_some_and(|&r| r == 0) && c.activated.is_some();
@@ -601,6 +602,25 @@ mod tests {
         assert_eq!(store.coupons[0].remaining_secs(1000), 60);
         assert!(store.tick(1002, 30, &here).is_empty());
         assert_eq!(store.tick(1004, 30, &here), [MAC_A]);
+    }
+
+    #[test]
+    fn guests_who_never_come_back_are_forgotten() {
+        let mut store = PortalStore::default();
+        let code = store.create_coupons(1, 60, TimeMode::Connected, 1, 0).unwrap().remove(0).code;
+        store.redeem(&form(&code), MAC_A, 0).unwrap();
+        let here: HashSet<String> = [MAC_A.to_string()].into();
+        store.tick(600, 600, &here); // 10 minutes used out of 60
+        store.tick(600 + PORTAL_PURGE_AFTER_SECS - 1, 0, &HashSet::new());
+        assert_eq!(store.sessions.len(), 1);
+        store.tick(600 + PORTAL_PURGE_AFTER_SECS, 0, &HashSet::new());
+        assert!(store.sessions.is_empty());
+
+        // the time left on the coupon isn't lost, and someone still connected is never forgotten
+        let later = 700 + PORTAL_PURGE_AFTER_SECS;
+        assert_eq!(store.redeem(&form(&code), MAC_A, later).unwrap(), 3000);
+        store.tick(later + PORTAL_PURGE_AFTER_SECS, 0, &here);
+        assert_eq!(store.sessions.len(), 1);
     }
 
     #[test]

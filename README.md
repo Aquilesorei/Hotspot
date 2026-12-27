@@ -48,8 +48,17 @@ Devices get addresses in `192.168.12.0/24`. If that network is already in use on
 Wi-Fi, Docker or a VPN), the hotspot refuses to start: add `subnet = "192.168.77.0/24"` to the profile in
 `profiles.toml`, or any other private `/24`.
 
-Portal coupons and sessions are stored in `/var/lib/hotspot/portal`. Names and phone numbers are erased
-30 days after a session ends.
+### Guests' personal data
+
+Portal coupons and sessions are stored in `/var/lib/hotspot/portal`, in files only root can read. Members of the
+`hotspot` group see them in the app. A guest's session (name,
+phone number, MAC and IP addresses, connection times) is erased 30 days after their device was last seen, even if
+their coupon still has time. They can then sign in again with the same coupon.
+
+The erasing is done by the background service, when it starts and every hour, for all portal profiles. While the
+service or the computer is off, nothing is erased.
+
+CSV files exported from the app are never erased: delete them yourself.
 
 ## What devices can reach
 

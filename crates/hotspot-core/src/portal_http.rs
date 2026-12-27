@@ -312,7 +312,7 @@ fn form_page(page: &PageInfo, f: &Fields, error: Option<&str>) -> String {
 <input id=\"ph\" name=\"phone\" type=\"tel\" inputmode=\"tel\" autocomplete=\"tel-national\" maxlength=\"20\" required value=\"{phone}\"></div>\
 <label for=\"cc\">Coupon code</label><input id=\"cc\" name=\"code\" autocapitalize=\"characters\" autocomplete=\"off\" maxlength=\"20\" placeholder=\"XXXX-XXXX\" required value=\"{code}\">\
 <button type=\"submit\">Connect</button></form></main>\
-<p class=\"foot\">Your name and phone number are deleted 30 days after your access ends.</p>",
+<p class=\"foot\">Your name and phone number are deleted from this hotspot 30 days after your last connection. Its owner can export them, and exported copies are not deleted automatically.</p>",
         first = escape(&f.first_name),
         last = escape(&f.last_name),
         phone = escape(&f.phone),

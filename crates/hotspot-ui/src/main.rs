@@ -1045,9 +1045,13 @@ fn export_users(app: &MainWindow) {
         ));
     }
     match std::fs::write(&file, csv) {
-        Ok(()) => push_notice(app, "export", NoticeKind::Info, "Users exported", &file.display().to_string(), true),
+        Ok(()) => push_notice(app, "export", NoticeKind::Info, "Users exported", &users_exported(&file), true),
         Err(e) => push_notice(app, "export", NoticeKind::Error, "Couldn't export users", &e.to_string(), true),
     }
+}
+
+fn users_exported(file: &std::path::Path) -> String {
+    format!("{} Names and phone numbers in this file are never erased automatically: delete it when you're done.", file.display())
 }
 
 fn open_users(app: &MainWindow) {

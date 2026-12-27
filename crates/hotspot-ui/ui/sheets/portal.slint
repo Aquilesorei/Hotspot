@@ -306,7 +306,7 @@ export component UsersSheet inherits VerticalLayout {
                 spacing: 8px;
                 Text {
                     text: AppState.users.length == 0 ? (AppState.users-filter == "" ? "No one has signed in yet." : "No match.")
-                        : "\{AppState.users.length} sign-ins · tap one for details. Kept 30 days after they end.";
+                        : "\{AppState.users.length} sign-ins · tap one for details. Deleted 30 days after the device was last seen.";
                     color: Theme.text-2;
                     font-size: Theme.small;
                     wrap: word-wrap;

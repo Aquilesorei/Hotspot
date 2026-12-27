@@ -80,7 +80,7 @@ pub(crate) const PORTAL_SAVE_EVERY: Duration = Duration::from_secs(30);
 pub(crate) const PORTAL_ALLOWED_SET: &str = "portal_allowed";
 pub(crate) const PORTAL_CHAIN: &str = "portal_redirect";
 pub(crate) const ARP_TABLE: &str = "/proc/net/arp";
-/// Names and phone numbers are erased this long after a session ends.
+/// Names and phone numbers are erased this long after the device was last seen.
 pub(crate) const PORTAL_PURGE_AFTER_SECS: u64 = 30 * 24 * 3600;
 /// Connections and disconnections kept per session; older ones are dropped.
 pub(crate) const PORTAL_HISTORY_MAX: usize = 200;
