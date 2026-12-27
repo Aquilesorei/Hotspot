@@ -4,8 +4,9 @@ import { MainView } from "main_view.slint";
 import { ProfileSheet } from "sheets/profile.slint";
 import { CouponsSheet, UsersSheet } from "sheets/portal.slint";
 import { BlockedSheet } from "sheets/blocked.slint";
+import { TrustedSheet } from "sheets/trusted.slint";
 import { SettingsSheet } from "sheets/settings.slint";
-import { ConfirmDialog, InputDialog } from "dialogs.slint";
+import { AccessDialog, ConfirmDialog, InputDialog } from "dialogs.slint";
 
 // what the Rust side uses
 export { Phase, Unsupported, Sheet, Dialog, Profile, Upstream, Client, UserRow, CouponRow, BlockedDevice, Notice, AppState } from "state.slint";
@@ -24,10 +25,15 @@ export component MainWindow inherits Window {
     if AppState.sheet == Sheet.none: MainView { }
     if AppState.sheet == Sheet.profile-new || AppState.sheet == Sheet.profile-edit: ProfileSheet { }
     if AppState.sheet == Sheet.blocked: BlockedSheet { }
+    if AppState.sheet == Sheet.trusted: TrustedSheet { }
     if AppState.sheet == Sheet.coupons: CouponsSheet { }
     if AppState.sheet == Sheet.users: UsersSheet { }
     if AppState.sheet == Sheet.settings: SettingsSheet { }
     if AppState.dialog == Dialog.restart || AppState.dialog == Dialog.delete || AppState.dialog == Dialog.close || AppState.dialog == Dialog.block-all: ConfirmDialog {
+        width: parent.width;
+        height: parent.height;
+    }
+    if AppState.dialog == Dialog.access: AccessDialog {
         width: parent.width;
         height: parent.height;
     }

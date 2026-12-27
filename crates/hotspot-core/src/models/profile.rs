@@ -12,7 +12,7 @@ use crate::constants::{
     BAND_5GHZ_MIN_MHZ, DEFAULT_DNS, DEFAULT_SUBNET, GENERATED_PASSPHRASE_LEN, MAX_CLIENTS, PASSPHRASE_ALPHABET,
     PASSPHRASE_LEN, PORTAL_DEVICES_PER_COUPON, PORTAL_MAX_DURATION_MIN, PROFILES_FILE, SSID_LEN,
 };
-use super::{normalize_mac, validate_country_code, BlockedDevice, PortalSettings, ProfileKind};
+use super::{normalize_mac, validate_country_code, BlockedDevice, PortalSettings, ProfileKind, TrustedDevice};
 use crate::error::{HotspotError as E, Result};
 
 
@@ -38,6 +38,9 @@ pub struct HotspotProfile {
     pub upstream_dns: Vec<IpAddr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocked: Vec<BlockedDevice>,
+    /// Devices that may reach the services of this computer. Always empty for portal profiles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted: Vec<TrustedDevice>,
     /// Names given by the user, by MAC.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub aliases: BTreeMap<String, String>,
@@ -62,6 +65,7 @@ impl HotspotProfile {
             subnet: default_subnet(),
             upstream_dns: default_dns(),
             blocked: Vec::new(),
+            trusted: Vec::new(),
             aliases: BTreeMap::new(),
             hidden: false,
             max_clients: None,
@@ -77,12 +81,21 @@ impl HotspotProfile {
         Self { kind: ProfileKind::Portal, portal: Some(PortalSettings::default()), ..Self::new(name, ssid, "") }
     }
 
+    /// Blocking a device also ends its access to this computer.
+    pub fn with_blocked(mut self, blocked: Vec<BlockedDevice>) -> Self {
+        self.trusted.retain(|t| !blocked.iter().any(|b| b.mac == t.mac));
+        Self { blocked, ..self }
+    }
+
     pub fn validate(&self) -> Result<()> {
         self.validate_ssid()?;
         self.validate_passphrase()?;
         self.validate_name()?;
-        for b in &self.blocked {
-            normalize_mac(&b.mac)?;
+        for d in self.blocked.iter().chain(&self.trusted) {
+            normalize_mac(&d.mac)?;
+        }
+        if self.kind == ProfileKind::Portal && !self.trusted.is_empty() {
+            return Err(E::invalid_profile("devices on a portal network can't get access to this computer"));
         }
         if self.max_clients.is_some_and(|n| !MAX_CLIENTS.contains(&n)) {
             return Err(E::invalid_profile(format!(

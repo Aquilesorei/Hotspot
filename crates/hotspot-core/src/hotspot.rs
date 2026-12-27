@@ -28,7 +28,7 @@ use crate::system::SystemBackend;
 use crate::error::{HotspotError, Result};
 use crate::forward::{docker_install, docker_installed, docker_present, docker_remove};
 use crate::models::{
-    normalize_mac, ProfileKind, BlockedDevice, ChannelClass, Client, Command, DeviceUsage, DnsmasqArgs, Event, Forwarding, HotspotProfile,
+    normalize_mac, ProfileKind, BlockedDevice, TrustedDevice, ChannelClass, Client, Command, DeviceUsage, DnsmasqArgs, Event, Forwarding, HotspotProfile,
     HotspotState, Probe, Status, UplinkInfo,
 };
 
@@ -102,6 +102,8 @@ pub struct Hotspot<B: NetworkBackend> {
     cut_macs: BTreeSet<String>,
     /// Temporary access deadlines by MAC; the device gets blocked when one passes.
     deadlines: HashMap<String, Instant>,
+    /// May reach this computer, in addition to the profile's own list.
+    trusted_until_stop: Vec<TrustedDevice>,
     /// Speed limits by MAC.
     speed: BTreeMap<String, u32>,
     applied_speed: Vec<(String, u32)>,
@@ -144,6 +146,7 @@ impl<B: NetworkBackend> Hotspot<B> {
             cut_all: false,
             cut_macs: BTreeSet::new(),
             deadlines: HashMap::new(),
+            trusted_until_stop: Vec::new(),
             speed: BTreeMap::new(),
             applied_speed: Vec::new(),
             usage: HashMap::new(),
@@ -308,6 +311,7 @@ impl<B: NetworkBackend> Hotspot<B> {
         self.cut_all = false;
         self.cut_macs.clear();
         self.deadlines.clear();
+        self.trusted_until_stop.clear();
         self.speed.clear();
         self.usage.clear();
         self.reported_clients.clear();
@@ -343,6 +347,8 @@ impl<B: NetworkBackend> Hotspot<B> {
             clients,
             internet_cut_all: self.cut_all,
             blocked: self.profile.as_ref().map(|p| p.blocked.clone()).unwrap_or_default(),
+            trusted: self.profile.as_ref().map(|p| p.trusted.clone()).unwrap_or_default(),
+            trusted_until_stop: self.trusted_until_stop.clone(),
             forwarding: self.forwarding.clone(),
         }
     }
@@ -394,8 +400,18 @@ impl<B: NetworkBackend> Hotspot<B> {
             None => PortalRules { allowed: Vec::new(), server: None },
         });
         let allowed = portal.as_ref().map(|p| p.allowed.iter().cloned().collect()).unwrap_or_default();
+        // a hand-edited file may list a device as both: blocked wins
+        let blocked = |mac: &String| profile.blocked.iter().any(|b| b.mac == *mac);
+        let trusted_macs = profile
+            .trusted
+            .iter()
+            .chain(&self.trusted_until_stop)
+            .map(|t| t.mac.clone())
+            .filter(|mac| !blocked(mac))
+            .collect();
+        let cut_macs = self.cut_macs.iter().cloned().collect();
         let uplink = self.st().uplink_iface.clone();
-        let rules = NftRules { uplink, cut_all: self.cut_all, cut_macs: self.cut_macs.iter().cloned().collect(), portal };
+        let rules = NftRules { uplink, cut_all: self.cut_all, cut_macs, trusted_macs, portal };
         self.backend.nft_install(&rules)?;
         if let Some(rt) = self.portal.as_mut() {
             rt.allowed = allowed;
@@ -419,12 +435,74 @@ impl<B: NetworkBackend> Hotspot<B> {
                 self.backend.block_client(&ctrl_dir, AP, &mac, block)?;
             }
             if block {
-                profile.blocked.push(BlockedDevice { mac, name });
+                profile.blocked.push(BlockedDevice { mac: mac.clone(), name });
+                if self.untrust(&mac)? {
+                    let event = self.trusted_changed();
+                    self.live.lock().unwrap().events.push(event);
+                }
             } else {
                 profile.blocked.retain(|b| b.mac != mac);
             }
         }
-        Ok(profile.blocked.clone())
+        Ok(self.status().blocked)
+    }
+
+    /// Lets a device reach every IPv4 service of this computer, until the hotspot stops unless
+    /// `always`. Saving `Status::trusted` to the profile file is up to the caller.
+    pub fn trust(&mut self, mac: &str, always: bool) -> Result<()> {
+        if self.run.is_none() {
+            return Err(HotspotError::NotRunning);
+        }
+        let mac = normalize_mac(mac)?;
+        let name = self.live.lock().unwrap().leases.get(&mac).and_then(|(_, host)| host.clone());
+        let profile = self.profile.as_mut().expect("profile is known while running");
+        if profile.kind == ProfileKind::Portal {
+            return Err(HotspotError::invalid_profile("devices on a portal network can't get access to this computer"));
+        }
+        if profile.blocked.iter().any(|b| b.mac == mac) {
+            return Err(HotspotError::invalid_profile(format!("{mac} is blocked: unblock it first")));
+        }
+        let had_access = profile.trusted.iter().chain(&self.trusted_until_stop).any(|t| t.mac == mac);
+        profile.trusted.retain(|t| t.mac != mac);
+        self.trusted_until_stop.retain(|t| t.mac != mac);
+        let list = if always { &mut profile.trusted } else { &mut self.trusted_until_stop };
+        list.push(TrustedDevice { mac: mac.clone(), name });
+        if !had_access {
+            self.apply_trust(&mac, true);
+        }
+        Ok(())
+    }
+
+    /// Returns whether the device had access.
+    pub fn untrust(&mut self, mac: &str) -> Result<bool> {
+        if self.run.is_none() {
+            return Err(HotspotError::NotRunning);
+        }
+        let mac = normalize_mac(mac)?;
+        let profile = self.profile.as_mut().expect("profile is known while running");
+        let had_access = profile.trusted.iter().chain(&self.trusted_until_stop).any(|t| t.mac == mac);
+        profile.trusted.retain(|t| t.mac != mac);
+        self.trusted_until_stop.retain(|t| t.mac != mac);
+        if had_access {
+            self.apply_trust(&mac, false);
+        }
+        Ok(had_access)
+    }
+
+    fn apply_trust(&mut self, mac: &str, trust: bool) {
+        if self.state != HotspotState::Running {
+            return;
+        }
+        if let Err(e) = self.backend.nft_trust_mac(mac, trust) {
+            // the lists are right: the next tick rebuilds the table from them
+            eprintln!("warning: could not change the access of {mac} to this computer, trying again: {e}");
+            self.rules_stale = true;
+        }
+    }
+
+    fn trusted_changed(&self) -> Event {
+        let status = self.status();
+        Event::TrustedChanged { trusted: status.trusted, until_stop: status.trusted_until_stop }
     }
 
     /// The device gets blocked after `minutes`; `None` removes the limit. Not saved: it ends with the session.
@@ -671,6 +749,14 @@ impl<B: NetworkBackend> Hotspot<B> {
             Command::LimitSpeed { mac, mbps } => return self.set_speed_limit(&mac, mbps).map(|_| None),
             Command::Block { mac } => return Ok(Some(Event::BlockedChanged { blocked: self.set_blocked(&mac, true)? })),
             Command::Unblock { mac } => return Ok(Some(Event::BlockedChanged { blocked: self.set_blocked(&mac, false)? })),
+            Command::Trust { mac, always } => {
+                self.trust(&mac, always)?;
+                return Ok(Some(self.trusted_changed()));
+            }
+            Command::Untrust { mac } => {
+                self.untrust(&mac)?;
+                return Ok(Some(self.trusted_changed()));
+            }
             Command::CutInternet { mac } => (mac, true),
             Command::RestoreInternet { mac } => (mac, false),
         };
@@ -1184,6 +1270,7 @@ mod tests {
         rules: Vec<String>,
         cut_all: bool,
         cut_macs: Vec<String>,
+        trusted_macs: Vec<String>,
         denied: Vec<String>,
         usage: HashMap<String, (u64, u64)>,
         tc: Vec<(String, u32)>,
@@ -1306,6 +1393,7 @@ mod tests {
             self.hit("nft_install")?;
             let mut w = self.w.borrow_mut();
             (w.nft, w.cut_all, w.cut_macs) = (true, rules.cut_all, rules.cut_macs.clone());
+            w.trusted_macs = rules.trusted_macs.clone();
             w.portal = rules.portal.as_ref().is_some_and(|p| p.server.is_some());
             w.portal_allowed = rules.portal.as_ref().map(|p| p.allowed.clone()).unwrap_or_default();
             Ok(())
@@ -1315,6 +1403,7 @@ mod tests {
             let mut w = self.w.borrow_mut();
             (w.nft, w.cut_all, w.portal) = (false, false, false);
             w.cut_macs.clear();
+            w.trusted_macs.clear();
             w.portal_allowed.clear();
             Ok(())
         }
@@ -1328,6 +1417,15 @@ mod tests {
             let macs = &mut self.w.borrow_mut().cut_macs;
             macs.retain(|m| m != mac);
             if cut {
+                macs.push(mac.into());
+            }
+            Ok(())
+        }
+        fn nft_trust_mac(&self, mac: &str, trust: bool) -> Result<()> {
+            self.hit("nft_trust_mac")?;
+            let macs = &mut self.w.borrow_mut().trusted_macs;
+            macs.retain(|m| m != mac);
+            if trust {
                 macs.push(mac.into());
             }
             Ok(())
@@ -1923,6 +2021,109 @@ mod tests {
         h.backend().freq.set(5180);
         h.tick().unwrap();
         assert_eq!(h.backend().w.borrow().denied, ["00:00:5e:00:53:01"]);
+    }
+
+    #[test]
+    fn trusted_devices() {
+        let (a, b) = ("aa:bb:cc:dd:ee:ff", "00:00:5e:00:53:01");
+        let device = |mac: &str| TrustedDevice { mac: mac.into(), name: None };
+        let nft = |h: &Hotspot<Mock>| h.backend().w.borrow().trusted_macs.clone();
+        let mut h = hotspot(Mock::new());
+        assert!(matches!(h.trust(a, true), Err(HotspotError::NotRunning)));
+        assert!(profile().trusted.is_empty());
+        h.start(&HotspotProfile { trusted: vec![device(a)], ..profile() }).unwrap();
+        assert_eq!(nft(&h), [a]);
+
+        let event = h.handle(Command::Trust { mac: b.to_uppercase(), always: false }).unwrap();
+        assert_eq!(event, Some(Event::TrustedChanged { trusted: vec![device(a)], until_stop: vec![device(b)] }));
+        assert_eq!(nft(&h), [a, b]);
+
+        // both come back with a repair, and with the uplink
+        h.backend().w.borrow_mut().nft = false;
+        h.backend().w.borrow_mut().trusted_macs.clear();
+        h.tick().unwrap();
+        assert_eq!(nft(&h), [a, b]);
+        lose_uplink(&mut h);
+        h.backend().freq.set(5180);
+        h.tick().unwrap();
+        assert_eq!(nft(&h), [a, b]);
+        h.backend().freq.set(2427);
+        for _ in 0..FREQ_CHANGE_TICKS {
+            h.tick().unwrap();
+        }
+        assert_eq!((h.status().ap_channel, nft(&h)), (Some(4), vec![a.to_string(), b.to_string()]));
+
+        // stopping ends the temporary access only
+        let p = h.profile.clone().unwrap();
+        h.stop().unwrap();
+        h.start(&p).unwrap();
+        assert_eq!(nft(&h), [a]);
+        assert!(h.status().trusted_until_stop.is_empty());
+    }
+
+    #[test]
+    fn a_device_has_one_kind_of_access_at_a_time() {
+        let mac = "aa:bb:cc:dd:ee:ff";
+        let mut h = hotspot(Mock::new());
+        h.start(&profile()).unwrap();
+        for always in [false, true, false] {
+            h.trust(mac, always).unwrap();
+            let status = h.status();
+            assert_eq!((status.trusted.len(), status.trusted_until_stop.len()), if always { (1, 0) } else { (0, 1) });
+            assert_eq!(h.backend().w.borrow().trusted_macs, [mac]);
+        }
+        // a failed removal is repaired on the next tick
+        h.backend().fail.set(Some("nft_trust_mac"));
+        h.handle(Command::Untrust { mac: mac.into() }).unwrap();
+        assert!(h.status().trusted_until_stop.is_empty());
+        assert_eq!(h.backend().w.borrow().trusted_macs, [mac]);
+        h.tick().unwrap();
+        assert!(h.backend().w.borrow().trusted_macs.is_empty());
+    }
+
+    #[test]
+    fn blocking_ends_the_access_to_this_computer() {
+        let mac = "aa:bb:cc:dd:ee:ff";
+        for always in [false, true] {
+            let mut h = hotspot(Mock::new());
+            h.start(&profile()).unwrap();
+            h.trust(mac, always).unwrap();
+            h.set_blocked(mac, true).unwrap();
+            assert!(h.backend().w.borrow().trusted_macs.is_empty());
+            assert!(h.take_events().contains(&Event::TrustedChanged { trusted: vec![], until_stop: vec![] }));
+            assert!(h.trust(mac, always).is_err());
+
+            h.set_blocked(mac, false).unwrap();
+            assert!(h.status().trusted.is_empty() && h.status().trusted_until_stop.is_empty());
+        }
+    }
+
+    #[test]
+    fn portal_networks_never_give_access_to_this_computer() {
+        let mac = "aa:bb:cc:dd:ee:ff";
+        let mut h = hotspot(Mock::new());
+        h.portal_dir = h.runtime_dir.with_extension("trust-portal");
+        let portal = HotspotProfile::new_portal("cafe", "Cafe Wi-Fi");
+        let with_access = HotspotProfile { trusted: vec![TrustedDevice { mac: mac.into(), name: None }], ..portal.clone() };
+        assert!(matches!(h.start(&with_access), Err(HotspotError::InvalidProfile(_))));
+
+        h.start(&portal).unwrap();
+        for always in [false, true] {
+            let refused = h.handle(Command::Trust { mac: mac.into(), always });
+            assert!(matches!(refused, Err(HotspotError::InvalidProfile(_))));
+        }
+        assert!(h.status().trusted.is_empty() && h.status().trusted_until_stop.is_empty());
+        assert!(h.backend().w.borrow().trusted_macs.is_empty());
+        h.stop().unwrap();
+        let _ = fs::remove_dir_all(&h.portal_dir);
+    }
+
+    #[test]
+    fn a_device_both_blocked_and_trusted_gets_no_access() {
+        let device = TrustedDevice { mac: "aa:bb:cc:dd:ee:ff".into(), name: None };
+        let mut h = hotspot(Mock::new());
+        h.start(&HotspotProfile { blocked: vec![device.clone()], trusted: vec![device], ..profile() }).unwrap();
+        assert!(h.backend().w.borrow().trusted_macs.is_empty());
     }
 
     #[test]

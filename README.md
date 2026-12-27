@@ -81,10 +81,26 @@ a leading apostrophe (`'+919876543210`), so that a spreadsheet shows them as tex
 ## What devices can reach
 
 - **Internet**: yes, through the upstream Wi-Fi. On a portal network, only after entering a coupon.
-- **This computer**: only DHCP, DNS, ping and the portal page.
+- **This computer**: only DHCP, DNS, ping and the portal page, unless you give a device access (see below).
 - **Containers and virtual machines** on this computer: no, even on ports published by Docker.
 - **Each other**: yes on a standard network, no on a portal network.
 - **The upstream private network** (its router, other machines on it): yes, like internet access.
+
+### Giving a device access to this computer
+
+On a standard network, **Access to this PC** in a device's menu lets it reach every service of this computer over IPv4:
+SSH, shared files, databases, KDE Connect… It is off by default, and you can turn it on:
+
+- **Until the hotspot stops**: kept while the hotspot is paused or changes channel, then forgotten.
+- **Always**: saved with the profile, so it applies each time you use it.
+
+Containers and virtual machines stay out of reach, and so does IPv6. Portal networks don't have this option.
+
+The app shows which devices have access and of which kind, even when they aren't connected. Turning it off also ends
+the connections the device had open. Blocking a device removes its access, and unblocking it doesn't give it back.
+
+Devices are recognized by their MAC address. Someone who knows the Wi-Fi password can copy the one of a device that
+has access: keep passwords on your services.
 
 ## What stays after stopping
 
@@ -112,6 +128,8 @@ While `start` runs, it accepts these commands:
 |---|---|
 | `cut [mac]`, `restore [mac]` | Cut or restore internet, for one device or everyone |
 | `block <mac>`, `unblock <mac>` | Refuse a device on the network, or accept it again |
+| `trust <mac>`, `trust <mac> always` | Give a device access to this computer until the hotspot stops, or always (standard profiles only) |
+| `untrust <mac>` | Remove that access |
 | `allow <mac> <minutes\|off>` | Give a device access for a limited time |
 | `limit <mac> <mbps\|off>` | Limit a device's speed |
 | `stop` or Enter | Stop the hotspot |

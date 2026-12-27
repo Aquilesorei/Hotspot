@@ -27,6 +27,9 @@ pub struct BlockedDevice {
     pub name: Option<String>,
 }
 
+/// May reach the services of this computer.
+pub type TrustedDevice = BlockedDevice;
+
 /// Profiles written before names were kept store a bare MAC string.
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -37,10 +40,12 @@ enum BlockedRepr {
 
 impl From<BlockedRepr> for BlockedDevice {
     fn from(r: BlockedRepr) -> Self {
-        match r {
-            BlockedRepr::Mac(mac) => Self { mac, name: None },
-            BlockedRepr::Full { mac, name } => Self { mac, name },
-        }
+        let (mac, name) = match r {
+            BlockedRepr::Mac(mac) => (mac, None),
+            BlockedRepr::Full { mac, name } => (mac, name),
+        };
+        // a MAC typed in capitals must still match; `validate` reports an invalid one
+        Self { mac: normalize_mac(&mac).unwrap_or(mac), name }
     }
 }
 
@@ -71,7 +76,11 @@ pub enum Event {
     PortalSessionEnded { mac: String },
     PortalData { profile: String, coupons: Vec<CouponView>, sessions: Vec<SessionView> },
     /// The profile's blocked list changed: the caller saves it to the profile file.
+    /// Its trusted devices that are now blocked are no longer trusted: see `HotspotProfile::with_blocked`.
     BlockedChanged { blocked: Vec<BlockedDevice> },
+    /// The devices that may reach this computer changed. The caller saves `trusted` to the profile
+    /// file; `until_stop` is never saved.
+    TrustedChanged { trusted: Vec<TrustedDevice>, until_stop: Vec<TrustedDevice> },
     Error { message: String },
 }
 
@@ -127,20 +136,22 @@ impl fmt::Display for Event {
             Event::AccessExpired { mac } => write!(f, "{mac}: temporary access expired, device blocked"),
             Event::InternetCutAll { cut: true } => write!(f, "internet cut for every client"),
             Event::InternetCutAll { cut: false } => write!(f, "internet restored for every client"),
-            Event::BlockedChanged { blocked } => {
-                let list: Vec<String> = blocked
-                    .iter()
-                    .map(|b| b.name.as_ref().map_or(b.mac.clone(), |n| format!("{n} ({})", b.mac)))
-                    .collect();
-                if list.is_empty() {
-                    write!(f, "blocked: none")
-                } else {
-                    write!(f, "blocked: {}", list.join(", "))
-                }
-            }
+            Event::BlockedChanged { blocked } => write!(f, "blocked: {}", device_list(blocked)),
+            Event::TrustedChanged { trusted, until_stop } => write!(
+                f,
+                "access to this computer: always: {}; until the hotspot stops: {}",
+                device_list(trusted),
+                device_list(until_stop)
+            ),
             Event::Error { message } => write!(f, "error: {message}"),
         }
     }
+}
+
+fn device_list(devices: &[BlockedDevice]) -> String {
+    let list: Vec<String> =
+        devices.iter().map(|d| d.name.as_ref().map_or(d.mac.clone(), |n| format!("{n} ({})", d.mac))).collect();
+    if list.is_empty() { "none".into() } else { list.join(", ") }
 }
 
 /// Orders sent to a running hotspot. `mac: None` means every client.
@@ -152,6 +163,14 @@ pub enum Command {
     RestoreInternet { mac: Option<String> },
     Block { mac: String },
     Unblock { mac: String },
+    /// Lets a device reach the services of this computer, until the hotspot stops unless `always`.
+    /// Standard profiles only.
+    Trust {
+        mac: String,
+        #[serde(default)]
+        always: bool,
+    },
+    Untrust { mac: String },
     /// `minutes: None` removes the time limit.
     AllowFor { mac: String, minutes: Option<u32> },
     /// `mbps: None` removes the limit.
@@ -200,7 +219,7 @@ mod tests {
         struct P {
             blocked: Vec<BlockedDevice>,
         }
-        let p: P = toml::from_str(r#"blocked = ["aa:bb:cc:dd:ee:ff", { mac = "00:00:5e:00:53:01", name = "phone" }]"#).unwrap();
+        let p: P = toml::from_str(r#"blocked = ["AA:BB:CC:DD:EE:FF", { mac = "00:00:5e:00:53:01", name = "phone" }]"#).unwrap();
         assert_eq!(p.blocked[0], BlockedDevice { mac: "aa:bb:cc:dd:ee:ff".into(), name: None });
         assert_eq!(p.blocked[1].name.as_deref(), Some("phone"));
     }

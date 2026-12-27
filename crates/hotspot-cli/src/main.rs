@@ -60,6 +60,10 @@ enum Cmd {
     /// Internal: saves a profile's blocked list, given as JSON (run as the calling user)
     #[command(hide = true)]
     SetBlocked { name: String, blocked: String },
+
+    /// Internal: same for the devices that may reach this computer
+    #[command(hide = true)]
+    SetTrusted { name: String, trusted: String },
 }
 
 const RUNUSER: &str = "runuser";
@@ -68,7 +72,9 @@ fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let path = cli.profiles.as_deref();
 
-    if let (Some(user), Cmd::Add { .. } | Cmd::List | Cmd::ProfileJson { .. } | Cmd::SetBlocked { .. }) = (caller(), &cli.cmd) {
+    if let (Some(user), Cmd::Add { .. } | Cmd::List | Cmd::ProfileJson { .. } | Cmd::SetBlocked { .. } | Cmd::SetTrusted { .. }) =
+        (caller(), &cli.cmd)
+    {
         let status = same_command_as(&user, std::env::args_os().skip(1)).status()?;
         std::process::exit(status.code().unwrap_or(1));
     }
@@ -105,9 +111,12 @@ fn main() -> anyhow::Result<()> {
         Cmd::Daemon => daemon::run()?,
         Cmd::ProfileJson { key } => println!("{}", serde_json::to_string(&ProfileStore::get(&key, path)?)?),
         Cmd::SetBlocked { name, blocked } => {
-            let p = ProfileStore::get(&name, path)?;
             let blocked = serde_json::from_str(&blocked)?;
-            ProfileStore::upsert(Some(&p.name), HotspotProfile { blocked, ..p.clone() }, path)?;
+            edit_profile(&name, path, |p| p.with_blocked(blocked))?;
+        }
+        Cmd::SetTrusted { name, trusted } => {
+            let trusted = serde_json::from_str(&trusted)?;
+            edit_profile(&name, path, |p| HotspotProfile { trusted, ..p })?;
         }
     }
     Ok(())
@@ -172,7 +181,7 @@ fn start(profile: &str, path: Option<&Path>, json: bool) -> anyhow::Result<()> {
     if !json {
         println!(
             "Commands: cut [mac], restore [mac], block <mac>, unblock <mac>, allow <mac> <minutes|off>, \
-             limit <mac> <mbps|off>. Enter or `stop` to quit."
+             limit <mac> <mbps|off>, trust <mac> [always], untrust <mac>. Enter or `stop` to quit."
         );
     }
 
@@ -199,10 +208,13 @@ fn start(profile: &str, path: Option<&Path>, json: bool) -> anyhow::Result<()> {
             return; // byte counters every few seconds would drown the terminal
         }
         print(event.to_string(), serde_json::to_value(event).expect("Event is serializable"));
-        if let Event::BlockedChanged { blocked } = event {
-            if let Err(e) = save_blocked(&p, blocked, path) {
-                eprintln!("warning: could not save the blocked list: {e:#}");
-            }
+        let saved = match event {
+            Event::BlockedChanged { blocked } => save_devices("set-blocked", &p.name, blocked, path),
+            Event::TrustedChanged { trusted, .. } => save_devices("set-trusted", &p.name, trusted, path),
+            _ => Ok(()),
+        };
+        if let Err(e) = saved {
+            eprintln!("warning: could not save the device list: {e:#}");
         }
     })?;
     print("stopped".into(), json!({ "event": "stopped" }));
@@ -220,6 +232,10 @@ fn caller() -> Option<String> {
 fn as_user(user: &str, path: Option<&Path>, args: &[&str]) -> Process {
     let mut c = Process::new(RUNUSER);
     c.args(["-u", user, "--"]).arg(std::env::current_exe().expect("own executable path"));
+    own_command(c, path, args)
+}
+
+fn own_command(mut c: Process, path: Option<&Path>, args: &[&str]) -> Process {
     if let Some(p) = path {
         c.arg("--profiles").arg(p);
     }
@@ -245,15 +261,22 @@ fn load_profile(key: &str, path: Option<&Path>) -> anyhow::Result<HotspotProfile
     Ok(p)
 }
 
-fn save_blocked(p: &HotspotProfile, blocked: &[BlockedDevice], path: Option<&Path>) -> anyhow::Result<()> {
-    let Some(user) = caller() else {
-        // re-read: the profile may have changed (aliases, settings) since the hotspot started
-        let current = ProfileStore::get(&p.name, path)?;
-        ProfileStore::upsert(Some(&p.name), HotspotProfile { blocked: blocked.to_vec(), ..current }, path)?;
-        return Ok(());
+/// Reads the file again: the profile may have changed (aliases, settings) since the hotspot started.
+fn edit_profile(name: &str, path: Option<&Path>, change: impl FnOnce(HotspotProfile) -> HotspotProfile) -> anyhow::Result<()> {
+    let p = ProfileStore::get(name, path)?;
+    ProfileStore::upsert(Some(&p.name.clone()), change(p), path)?;
+    Ok(())
+}
+
+/// Runs our own `set-blocked` or `set-trusted`, as the calling user under sudo or pkexec.
+fn save_devices(command: &str, profile: &str, devices: &[BlockedDevice], path: Option<&Path>) -> anyhow::Result<()> {
+    let json = serde_json::to_string(devices)?;
+    let args = [command, profile, &json];
+    let mut save = match caller() {
+        Some(user) => as_user(&user, path, &args),
+        None => own_command(Process::new(std::env::current_exe()?), path, &args),
     };
-    let json = serde_json::to_string(blocked)?;
-    let out = as_user(&user, path, &["set-blocked", &p.name, &json]).output().context(RUNUSER)?;
+    let out = save.output().context("saving the profile")?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
     }
@@ -277,6 +300,12 @@ fn parse_text(line: &str) -> Result<Command, String> {
         (Some("restore"), mac) => Command::RestoreInternet { mac },
         (Some("block"), Some(mac)) => Command::Block { mac },
         (Some("unblock"), Some(mac)) => Command::Unblock { mac },
+        (Some("trust"), Some(mac)) => match value {
+            None => Command::Trust { mac, always: false },
+            Some("always") => Command::Trust { mac, always: true },
+            Some(v) => return Err(format!("expected `always` or nothing: {v}")),
+        },
+        (Some("untrust"), Some(mac)) => Command::Untrust { mac },
         _ => return Err(format!("unknown command: {line}")),
     })
 }
@@ -292,6 +321,19 @@ mod tests {
         let add = ["hotspot-cli", "add", "home", "--ssid", "MyHotspot"];
         assert!(Cli::try_parse_from(add).is_ok());
         assert!(Cli::try_parse_from(add.into_iter().chain(["--passphrase", "a long password"])).is_err());
+    }
+
+    #[test]
+    fn device_lists_are_saved_in_the_profile() {
+        let path = std::env::temp_dir().join(format!("hs-cli-{}.toml", std::process::id()));
+        ProfileStore::store("home", "MyHotspot", "a long password", Some(&path)).unwrap();
+        let device = |mac: &str| BlockedDevice { mac: mac.into(), name: None };
+        let both = vec![device("aa:bb:cc:dd:ee:ff"), device("00:00:5e:00:53:01")];
+        edit_profile("home", Some(&path), |p| HotspotProfile { trusted: both.clone(), ..p }).unwrap();
+        edit_profile("home", Some(&path), |p| p.with_blocked(vec![both[0].clone()])).unwrap();
+        let p = ProfileStore::get("home", Some(&path)).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!((p.blocked, p.trusted), (vec![both[0].clone()], vec![both[1].clone()]));
     }
 
     #[test]
@@ -313,6 +355,11 @@ mod tests {
         assert_eq!(parse_text("restore aa:bb:cc:dd:ee:ff"), Ok(Command::RestoreInternet { mac: mac() }));
         assert_eq!(parse_text("block aa:bb:cc:dd:ee:ff"), Ok(Command::Block { mac: mac().unwrap() }));
         assert!(parse_text("block").is_err());
+        assert_eq!(parse_text("trust aa:bb:cc:dd:ee:ff"), Ok(Command::Trust { mac: mac().unwrap(), always: false }));
+        assert_eq!(parse_text("trust aa:bb:cc:dd:ee:ff always"), Ok(Command::Trust { mac: mac().unwrap(), always: true }));
+        assert!(parse_text("trust aa:bb:cc:dd:ee:ff 30").is_err());
+        assert_eq!(parse_text("untrust aa:bb:cc:dd:ee:ff"), Ok(Command::Untrust { mac: mac().unwrap() }));
+        assert!(parse_text("trust").is_err());
         assert_eq!(parse_text("allow aa:bb:cc:dd:ee:ff 30"), Ok(Command::AllowFor { mac: mac().unwrap(), minutes: Some(30) }));
         assert_eq!(parse_text("limit aa:bb:cc:dd:ee:ff off"), Ok(Command::LimitSpeed { mac: mac().unwrap(), mbps: None }));
         assert!(parse_text("limit aa:bb:cc:dd:ee:ff fast").is_err());

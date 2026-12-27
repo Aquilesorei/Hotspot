@@ -15,7 +15,7 @@ use crate::models::{normalize_mac, DnsmasqArgs, PhyCaps, UplinkInfo, WifiAdapter
 use crate::parse;
 use crate::portal_http::{PageInfo, PortalRequest, PortalServer};
 use crate::constants::{PORTAL_HOSTNAME, 
-    bin, AP_IFACE, ARP_TABLE, CUT_IFACES_SET, CUT_MACS_SET, PORTAL_ALLOWED_SET, PORTAL_CHAIN, USAGE_DOWN_SET, USAGE_UP_SET, FWD_CHAIN, INPUT_CHAIN, IP_FORWARD, KILL_POLL, KILL_TIMEOUT, NAT_TABLE,
+    bin, AP_IFACE, ARP_TABLE, CUT_IFACES_SET, CUT_MACS_SET, TRUSTED_MACS_SET, PORTAL_ALLOWED_SET, PORTAL_CHAIN, USAGE_DOWN_SET, USAGE_UP_SET, FWD_CHAIN, INPUT_CHAIN, IP_FORWARD, KILL_POLL, KILL_TIMEOUT, NAT_TABLE,
     DNSMASQ_USER, NM_ACTIVATED, NM_UNMANAGED_CONF_PATH,
 };
 use crate::runner::{command, run, run_ok, run_unit, run_with_input, succeeds};
@@ -100,10 +100,18 @@ fn nft_script(rules: &NftRules) -> String {
     // clients may only reach DHCP, DNS and the portal on this computer: the firewalld zone
     // `trusted` would otherwise expose every local service (SSH, dev servers…)
     add(format!("add chain ip {NAT_TABLE} {INPUT_CHAIN} {{ type filter hook input priority 0; }}"));
-    add(format!("add rule ip {NAT_TABLE} {INPUT_CHAIN} iifname {AP_IFACE} ct state established,related accept"));
+    // replies only: a connection opened by a device must end when it loses its access
+    add(format!("add rule ip {NAT_TABLE} {INPUT_CHAIN} iifname {AP_IFACE} ct direction reply ct state established,related accept"));
     add(format!("add rule ip {NAT_TABLE} {INPUT_CHAIN} iifname {AP_IFACE} udp dport {{ 53, 67 }} accept"));
     add(format!("add rule ip {NAT_TABLE} {INPUT_CHAIN} iifname {AP_IFACE} tcp dport 53 accept"));
     add(format!("add rule ip {NAT_TABLE} {INPUT_CHAIN} iifname {AP_IFACE} icmp type echo-request accept"));
+    if rules.portal.is_none() {
+        add(format!("add set ip {NAT_TABLE} {TRUSTED_MACS_SET} {{ type ether_addr; }}"));
+        if !rules.trusted_macs.is_empty() {
+            add(format!("add element ip {NAT_TABLE} {TRUSTED_MACS_SET} {{ {} }}", rules.trusted_macs.join(", ")));
+        }
+        add(format!("add rule ip {NAT_TABLE} {INPUT_CHAIN} iifname {AP_IFACE} ether saddr @{TRUSTED_MACS_SET} accept"));
+    }
     if let Some(server) = rules.portal.as_ref().and_then(|p| p.server) {
         add(format!("add rule ip {NAT_TABLE} {INPUT_CHAIN} iifname {AP_IFACE} tcp dport {} accept", server.port()));
         add(format!("add chain ip {NAT_TABLE} {PORTAL_CHAIN} {{ type nat hook prerouting priority dstnat; }}"));
@@ -290,6 +298,10 @@ impl NetworkBackend for SystemBackend {
         nft_set_element(CUT_MACS_SET, mac, cut)
     }
 
+    fn nft_trust_mac(&self, mac: &str, trust: bool) -> Result<()> {
+        nft_set_element(TRUSTED_MACS_SET, mac, trust)
+    }
+
     fn nft_portal_allow(&self, mac: &str, allow: bool) -> Result<()> {
         nft_set_element(PORTAL_ALLOWED_SET, mac, allow)
     }
@@ -398,7 +410,13 @@ mod tests {
     use crate::network_backend::PortalRules;
 
     fn script(portal: Option<PortalRules>) -> String {
-        nft_script(&NftRules { uplink: "wlo1".into(), cut_all: true, cut_macs: vec!["aa:bb:cc:dd:ee:ff".into()], portal })
+        nft_script(&NftRules {
+            uplink: "wlo1".into(),
+            cut_all: true,
+            cut_macs: vec!["aa:bb:cc:dd:ee:ff".into()],
+            trusted_macs: vec!["00:00:5e:00:53:01".into()],
+            portal,
+        })
     }
 
     #[test]
@@ -410,6 +428,20 @@ mod tests {
         assert!(script.contains("add element ip hsnat cut_ifaces { \"ap0\" }\n"));
         assert!(script.contains("add element ip hsnat cut_macs { aa:bb:cc:dd:ee:ff }\n"));
         assert!(!script.contains("portal"));
+    }
+
+    #[test]
+    fn trusted_devices_reach_this_computer_and_nothing_else() {
+        let standard = script(None);
+        assert!(standard.contains("add element ip hsnat trusted_macs { 00:00:5e:00:53:01 }\n"));
+        assert!(standard.ends_with(
+            "host_input iifname ap0 ether saddr @trusted_macs accept\nadd rule ip hsnat host_input iifname ap0 drop\n"
+        ));
+        assert!(standard.lines().filter(|l| l.contains("@trusted_macs")).all(|l| l.contains(" host_input ")));
+        assert!(standard.contains("host_input iifname ap0 ct direction reply ct state established,related accept\n"));
+
+        let server = Some("192.168.12.1:8080".parse().unwrap());
+        assert!(!script(Some(PortalRules { allowed: vec![], server })).contains("trusted"));
     }
 
     #[test]

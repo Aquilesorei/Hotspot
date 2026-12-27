@@ -1,6 +1,6 @@
 import { Theme } from "theme.slint";
 import { Card, Chip, Divider, Icon, IconButton, NoticeKind, PopupItem, Row } from "components.slint";
-import { AppState, Client, Dialog } from "state.slint";
+import { Access, AppState, Client, Dialog } from "state.slint";
 
 export component ClientRow inherits Rectangle {
     in property <Client> client;
@@ -82,6 +82,17 @@ export component ClientRow inherits Rectangle {
                 }
                 Rectangle { }
             }
+            if root.client.access != Access.off: HorizontalLayout {
+                padding-top: 4px;
+                Chip {
+                    text: root.client.access == Access.always ? "Access to this PC: always" : "Access to this PC: until stop";
+                    neutral: false;
+                    kind: NoticeKind.warn;
+                    has-icon: true;
+                    icon: @image-url("icons/laptop.svg");
+                }
+                Rectangle { }
+            }
             if root.no-internet: HorizontalLayout {
                 padding-top: 4px;
                 Chip {
@@ -151,6 +162,11 @@ export component ClientRow inherits Rectangle {
                     icon: @image-url("icons/x.svg");
                     danger: true;
                     clicked => { AppState.end-session(root.client.mac, true); }
+                }
+                if !AppState.current.portal: PopupItem {
+                    text: "Access to this PC…";
+                    icon: @image-url("icons/laptop.svg");
+                    clicked => { AppState.open-dialog(Dialog.access, root.client.mac); }
                 }
                 if !root.client.blocked: PopupItem {
                     text: "Block device";

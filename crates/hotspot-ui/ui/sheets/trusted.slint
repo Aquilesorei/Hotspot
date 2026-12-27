@@ -1,0 +1,85 @@
+import { ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { Button, ButtonKind, Card, Chip, Divider, Icon, NoticeKind } from "../components.slint";
+import { Access, AppState } from "../state.slint";
+import { SheetHeader } from "sheet-header.slint";
+
+export component TrustedSheet inherits VerticalLayout {
+    SheetHeader {
+        back: true;
+        title: "Access to this PC";
+        subtitle: "Profile: \{AppState.current.name}";
+    }
+    ScrollView {
+        // no sideways scrolling: content wraps or shrinks to the window
+        content-width: self.visible-width;
+        VerticalLayout {
+            padding: 16px;
+            spacing: 12px;
+            alignment: start;
+            if AppState.trusted.length == 0: Text {
+                text: "No device has access to this PC";
+                color: Theme.text-2;
+                font-size: Theme.body;
+                horizontal-alignment: center;
+            }
+            if AppState.trusted.length > 0: Card {
+                for device[i] in AppState.trusted: VerticalLayout {
+                    if i > 0: Divider { }
+                    VerticalLayout {
+                        padding-top: 12px;
+                        padding-bottom: 12px;
+                        spacing: 10px;
+                        HorizontalLayout {
+                            spacing: 12px;
+                            Rectangle {
+                                width: 40px;
+                                height: 40px;
+                                border-radius: 20px;
+                                background: Theme.warn-soft;
+                                Icon {
+                                    source: @image-url("../icons/laptop.svg");
+                                    tint: Theme.warn;
+                                }
+                            }
+                            VerticalLayout {
+                                horizontal-stretch: 1;
+                                alignment: center;
+                                Text {
+                                    text: device.name != "" ? device.name : "Unknown device";
+                                    color: device.name != "" ? Theme.text : Theme.text-2;
+                                    font-size: Theme.body;
+                                    font-weight: device.name != "" ? 700 : 600;
+                                }
+                                Text {
+                                    text: device.mac;
+                                    color: Theme.text-2;
+                                    font-family: Theme.mono;
+                                    font-size: Theme.caption;
+                                }
+                            }
+                            Chip {
+                                text: device.access == Access.always ? "Always" : "Until the hotspot stops";
+                                neutral: false;
+                                kind: NoticeKind.warn;
+                                y: (parent.height - self.height) / 2;
+                            }
+                        }
+                        Button {
+                            text: "Remove access";
+                            kind: ButtonKind.secondary;
+                            small: true;
+                            clicked => { AppState.set-access(device.mac, Access.off); }
+                        }
+                    }
+                }
+            }
+            Text {
+                text: "These devices can reach every service on this PC over IPv4, such as SSH, shared files or databases. “Always” is saved with the profile, so it applies whenever you use “\{AppState.current.name}”. Devices are recognized by their MAC address, which someone who knows the Wi-Fi password can copy.";
+                color: Theme.text-2;
+                font-size: Theme.caption;
+                wrap: word-wrap;
+            }
+        }
+    }
+}

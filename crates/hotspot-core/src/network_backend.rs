@@ -14,6 +14,8 @@ pub struct NftRules {
     pub uplink: String,
     pub cut_all: bool,
     pub cut_macs: Vec<String>,
+    /// May reach every IPv4 service of this computer. Ignored on portal networks.
+    pub trusted_macs: Vec<String>,
     pub portal: Option<PortalRules>,
 }
 
@@ -59,6 +61,8 @@ pub trait NetworkBackend {
     fn nft_cut_iface(&self, iface: &str, cut: bool) -> Result<()>;
     /// Drops forwarded traffic from one client. `mac` must be normalized.
     fn nft_cut_mac(&self, mac: &str, cut: bool) -> Result<()>;
+    /// `mac` must be normalized. Fails on portal networks, which don't have this set.
+    fn nft_trust_mac(&self, mac: &str, trust: bool) -> Result<()>;
     fn nft_nat_present(&self) -> bool;
     /// `mac` must be normalized.
     fn nft_portal_allow(&self, mac: &str, allow: bool) -> Result<()>;

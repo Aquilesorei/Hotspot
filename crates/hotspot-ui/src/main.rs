@@ -9,7 +9,7 @@ use std::process::{ChildStdin, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use hotspot_core::{
-    generate_passphrase, validate_country_code, BlockedDevice as Blocked, HotspotError, HotspotProfile, PortalSettings,
+    generate_passphrase, validate_country_code, BlockedDevice as Blocked, TrustedDevice as Trusted, HotspotError, HotspotProfile, PortalSettings,
     Probe, ProfileKind, ProfileStore, TimeMode, UplinkInfo, CONTROL_SOCKET, COUNTRY_CODES,
 };
 use serde_json::{json, Value};
@@ -56,6 +56,8 @@ struct Ui {
     coupons: Vec<Value>,
     /// Sessions of the profile shown in the Users sheet, newest first.
     users: Vec<Value>,
+    /// May reach this PC until the hotspot stops; the other ones are in the running profile.
+    trusted_until_stop: Vec<Trusted>,
     /// Durations offered by the coupons form, in minutes (the form adds "Custom…").
     coupon_durations: Vec<u64>,
 }
@@ -233,12 +235,13 @@ fn load_profiles(app: &MainWindow, keep: Option<&str>) {
     if profiles.is_empty() {
         state.set_selected(-1);
         state.set_blocked(model(Vec::new()));
+        state.set_trusted(model(Vec::new()));
         if state.get_idle() {
             state.set_phase(Phase::NoProfile);
         }
     } else {
         state.set_selected(selected as i32);
-        state.set_blocked(blocked_model(&profiles[selected].blocked, Some(&profiles[selected])));
+        show_device_lists(&state, &profiles[selected]);
         if state.get_phase() == Phase::NoProfile {
             state.set_phase(Phase::Stopped);
         }
@@ -246,9 +249,42 @@ fn load_profiles(app: &MainWindow, keep: Option<&str>) {
     ui(|u| u.profiles = profiles);
 }
 
-fn blocked_model(list: &[Blocked], profile: Option<&HotspotProfile>) -> ModelRc<BlockedDevice> {
-    let name = |b: &Blocked| profile.and_then(|p| p.display_name(&b.mac, b.name.as_deref())).or(b.name.clone());
-    model(list.iter().map(|b| BlockedDevice { mac: b.mac.as_str().into(), name: name(b).unwrap_or_default().into() }).collect())
+fn show_device_lists(state: &AppState, profile: &HotspotProfile) {
+    let name = |d: &Blocked| profile.display_name(&d.mac, d.name.as_deref()).unwrap_or_default().into();
+    let blocked = profile.blocked.iter().map(|d| BlockedDevice { mac: d.mac.as_str().into(), name: name(d) });
+    state.set_blocked(model(blocked.collect()));
+    let trusted = |d: &Trusted, access| TrustedDevice { mac: d.mac.as_str().into(), name: name(d), access };
+    let mut rows: Vec<TrustedDevice> = profile.trusted.iter().map(|d| trusted(d, Access::Always)).collect();
+    if state.get_running_profile() == profile.name.as_str() {
+        rows.extend(ui(|u| u.trusted_until_stop.clone()).iter().map(|d| trusted(d, Access::UntilStop)));
+    }
+    state.set_trusted(model(rows));
+}
+
+fn access_of(mac: &str, profile: Option<&HotspotProfile>, until_stop: &[Trusted]) -> Access {
+    if until_stop.iter().any(|t| t.mac == mac) {
+        Access::UntilStop
+    } else if profile.is_some_and(|p| p.trusted.iter().any(|t| t.mac == mac)) {
+        Access::Always
+    } else {
+        Access::Off
+    }
+}
+
+fn apply_trusted(app: &MainWindow, trusted: &Value, until_stop: &Value) {
+    // absent from a service older than this app
+    let Ok(trusted) = serde_json::from_value::<Vec<Trusted>>(trusted.clone()) else { return };
+    ui(|u| u.trusted_until_stop = serde_json::from_value(until_stop.clone()).unwrap_or_default());
+    let state = app.global::<AppState>();
+    match naming_profile(&state) {
+        Some(p) if p.trusted == trusted => {
+            if state.get_current().name == p.name.as_str() {
+                show_device_lists(&state, &p);
+            }
+            refresh_clients(app);
+        }
+        _ => update_running_profile(app, |p| HotspotProfile { trusted: trusted.clone(), ..p }),
+    }
 }
 
 fn form_max(state: &AppState) -> Result<Option<u32>, String> {
@@ -571,8 +607,9 @@ fn on_event(app: &MainWindow, event: Value) {
             // blocks made while no window was open (e.g. a guest whose time ran out) get saved now
             let blocked: Vec<Blocked> = serde_json::from_value(event["status"]["blocked"].clone()).unwrap_or_default();
             if naming_profile(&state).is_some_and(|p| p.blocked != blocked) {
-                apply_blocked(app, blocked);
+                update_running_profile(app, |p| p.with_blocked(blocked.clone()));
             }
+            apply_trusted(app, &event["status"]["trusted"], &event["status"]["trusted_until_stop"]);
             set_clients(app, &event["status"]["clients"], false);
             state.set_internet_cut_all(event["status"]["internet_cut_all"].as_bool().unwrap_or(false));
         }
@@ -611,8 +648,9 @@ fn on_event(app: &MainWindow, event: Value) {
         "internet_cut_all" => state.set_internet_cut_all(event["cut"].as_bool().unwrap_or(false)),
         "blocked_changed" => {
             let blocked: Vec<Blocked> = serde_json::from_value(event["blocked"].clone()).unwrap_or_default();
-            apply_blocked(app, blocked);
+            update_running_profile(app, |p| p.with_blocked(blocked.clone()));
         }
+        "trusted_changed" => apply_trusted(app, &event["trusted"], &event["until_stop"]),
         "wrong_password" => {
             let mac = event["mac"].as_str().unwrap_or_default();
             let body = format!("{mac} couldn't join. Forget the network on the device, then reconnect.");
@@ -724,11 +762,15 @@ fn handle_stopped(app: &MainWindow) {
         u.pkexec = None;
         u.clients.clear();
         u.seen.clear();
+        u.trusted_until_stop.clear();
         std::mem::take(&mut u.pending_restart)
     });
     refresh_clients(app);
     state.set_internet_cut_all(false);
     state.set_running_profile(SharedString::new());
+    if let Some(profile) = naming_profile(&state) {
+        show_device_lists(&state, &profile);
+    }
     remove_notice(app, "forwarding");
     remove_notice(app, "upstream-lost");
     remove_notices_with_prefix(app, "psk-");
@@ -793,6 +835,7 @@ fn refresh_clients(app: &MainWindow) {
                 connected: connected_label(c.since.elapsed().as_secs()).into(),
                 internet_cut: c.internet_cut,
                 blocked: blocked.iter().any(|b| b.mac == c.mac.as_str()),
+                access: access_of(&c.mac, profile.as_ref(), &u.trusted_until_stop),
                 usage: if c.down + c.up > 0 {
                     format!("↓ {} · ↑ {}", human_bytes(c.down), human_bytes(c.up)).into()
                 } else {
@@ -1201,35 +1244,39 @@ fn rename_device(app: &MainWindow, mac: &str, alias: &str) {
     }
 }
 
-/// The engine changed the blocked list. Update the cached profile right away rather than
+/// The engine changed the blocked or trusted devices. Update the cached profile right away rather than
 /// re-reading the file: with pkexec, hotspot-cli writes it a moment after sending the event.
 /// With the service, saving it is our job, since the service never writes user files.
-fn apply_blocked(app: &MainWindow, blocked: Vec<Blocked>) {
+fn update_running_profile(app: &MainWindow, change: impl Fn(HotspotProfile) -> HotspotProfile) {
     let state = app.global::<AppState>();
     let Some(name) = naming_profile(&state).map(|p| p.name) else { return };
     ui(|u| {
         if let Some(p) = u.profiles.iter_mut().find(|p| p.name == name) {
-            p.blocked = blocked.clone();
+            *p = change(p.clone());
         }
     });
     if ui(|u| u.service.is_some()) {
-        let saved = ProfileStore::get(&name, None)
-            .and_then(|current| ProfileStore::upsert(Some(&name), HotspotProfile { blocked: blocked.clone(), ..current }, None));
+        let saved = ProfileStore::get(&name, None).and_then(|p| ProfileStore::upsert(Some(&name), change(p), None));
         if let Err(e) = saved {
-            push_notice(app, "profiles", NoticeKind::Error, "Couldn't save the blocked list", &e.to_string(), true);
+            push_notice(app, "profiles", NoticeKind::Error, "Couldn't save the profile's devices", &e.to_string(), true);
         }
     }
     if state.get_current().name == name.as_str() {
-        let profile = naming_profile(&state);
-        state.set_blocked(blocked_model(&blocked, profile.as_ref()));
+        if let Some(profile) = naming_profile(&state) {
+            show_device_lists(&state, &profile);
+        }
     }
     refresh_clients(app);
 }
 
-fn unblock_offline(app: &MainWindow, mac: &str) {
+fn runs_current_profile(state: &AppState) -> bool {
+    state.get_active() && state.get_current().name == state.get_running_profile()
+}
+
+fn edit_current_profile(app: &MainWindow, edit: impl FnOnce(&mut HotspotProfile)) {
     let name = app.global::<AppState>().get_current().name.to_string();
     let Some(mut profile) = ui(|u| u.profiles.iter().find(|p| p.name == name).cloned()) else { return };
-    profile.blocked.retain(|b| b.mac != mac);
+    edit(&mut profile);
     match ProfileStore::upsert(Some(&name), profile, None) {
         Ok(_) => load_profiles(app, Some(&name)),
         Err(e) => push_notice(app, "profiles", NoticeKind::Error, "Couldn't save the profile", &e.to_string(), true),
@@ -1304,8 +1351,9 @@ fn main() -> Result<(), slint::PlatformError> {
         state.set_selected(i);
         state.set_password_revealed(false);
         let profile = ui(|u| u.profiles.get(i as usize).cloned());
-        let blocked = profile.as_ref().map(|p| p.blocked.clone()).unwrap_or_default();
-        state.set_blocked(blocked_model(&blocked, profile.as_ref()));
+        if let Some(profile) = profile {
+            show_device_lists(&state, &profile);
+        }
     });
     on!(on_dismiss_notice, |app, id| remove_notice(&app, &id));
     on!(on_start, |app| start(&app));
@@ -1319,24 +1367,30 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     on!(on_block, |_app, mac| send(json!({ "cmd": "block", "mac": mac.as_str() })));
     on!(on_unblock, |app, mac| {
-        let state = app.global::<AppState>();
-        if state.get_active() && state.get_current().name == state.get_running_profile() {
+        if runs_current_profile(&app.global::<AppState>()) {
             send(json!({ "cmd": "unblock", "mac": mac.as_str() }));
         } else {
-            unblock_offline(&app, &mac);
+            edit_current_profile(&app, |p| p.blocked.retain(|b| b.mac != mac.as_str()));
         }
+    });
+    on!(on_set_access, |app, mac, access| match access {
+        Access::UntilStop | Access::Always => {
+            send(json!({ "cmd": "trust", "mac": mac.as_str(), "always": access == Access::Always }))
+        }
+        Access::Off if runs_current_profile(&app.global::<AppState>()) => {
+            send(json!({ "cmd": "untrust", "mac": mac.as_str() }))
+        }
+        Access::Off => edit_current_profile(&app, |p| p.trusted.retain(|t| t.mac != mac.as_str())),
     });
     on!(on_unblock_all, |app| {
         let state = app.global::<AppState>();
         let blocked: Vec<SharedString> = state.get_blocked().iter().map(|b| b.mac).collect();
-        if state.get_active() && state.get_current().name == state.get_running_profile() {
+        if runs_current_profile(&state) {
             for mac in blocked {
                 send(json!({ "cmd": "unblock", "mac": mac.as_str() }));
             }
         } else {
-            for mac in blocked {
-                unblock_offline(&app, &mac);
-            }
+            edit_current_profile(&app, |p| p.blocked.clear());
         }
     });
     on!(on_open_coupons, |app| open_coupons(&app));
@@ -1385,6 +1439,7 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_new_profile, |app| open_form(&app, false));
     on!(on_edit_profile, |app| open_form(&app, true));
     on!(on_open_blocked, |app| app.global::<AppState>().set_sheet(Sheet::Blocked));
+    on!(on_open_trusted, |app| app.global::<AppState>().set_sheet(Sheet::Trusted));
     on!(on_close_sheet, |app| {
         app.global::<AppState>().set_sheet(Sheet::None);
         ui(|u| u.edit_original = None);
@@ -1429,7 +1484,7 @@ fn main() -> Result<(), slint::PlatformError> {
                     send(json!({ "cmd": "block", "mac": client.mac.as_str() }));
                 }
             }
-            Dialog::Rename | Dialog::TimeLimit | Dialog::SpeedLimit | Dialog::None => {}
+            Dialog::Rename | Dialog::TimeLimit | Dialog::SpeedLimit | Dialog::Access | Dialog::None => {}
         }
     });
     on!(on_generate_password, |app| {
@@ -1447,6 +1502,10 @@ fn main() -> Result<(), slint::PlatformError> {
         let state = app.global::<AppState>();
         let client = ui(|u| u.clients.iter().find(|c| c.mac == mac.as_str()).map(|c| (c.expires_at.is_some(), c.speed.is_some())));
         let (has_time, has_speed) = client.unwrap_or_default();
+        if dialog == Dialog::Access {
+            let profile = naming_profile(&state);
+            state.set_dialog_access(ui(|u| access_of(&mac, profile.as_ref(), &u.trusted_until_stop)));
+        }
         let presets: Vec<SharedString> = match dialog {
             Dialog::TimeLimit => vec!["30 min".into(), "1 h".into(), "2 h".into()],
             Dialog::SpeedLimit => SPEED_PRESETS_MBPS.iter().map(|m| format!("{m} Mbit/s").into()).collect(),
@@ -1668,6 +1727,18 @@ mod tests {
         let up = super::connected_upstream(&up.unwrap());
         assert_eq!((up.connected, up.ssid.as_str(), up.channel, up.freq_mhz), (true, "HomeWiFi", 6, 2437));
         assert_eq!(up.band, super::band(2437));
+    }
+
+    #[test]
+    fn access_shown_for_a_device() {
+        let device = |mac: &str| super::Trusted { mac: mac.into(), name: None };
+        let mut p = super::HotspotProfile::new("home", "MyHotspot", "a long password");
+        p.trusted = vec![device("aa:bb:cc:dd:ee:ff")];
+        let until_stop = [device("00:00:5e:00:53:01")];
+        let access = |mac| super::access_of(mac, Some(&p), &until_stop);
+        assert_eq!(access("aa:bb:cc:dd:ee:ff"), super::Access::Always);
+        assert_eq!(access("00:00:5e:00:53:01"), super::Access::UntilStop);
+        assert_eq!(access("00:00:5e:00:53:02"), super::Access::Off);
     }
 
     #[test]

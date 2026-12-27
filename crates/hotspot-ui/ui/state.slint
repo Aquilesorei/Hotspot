@@ -4,9 +4,11 @@ export enum Phase { no-profile, stopped, authorizing, starting, running, waiting
 
 export enum Unsupported { none, no-ap-sta, no-upstream }
 
-export enum Sheet { none, profile-new, profile-edit, blocked, coupons, users, settings }
+export enum Sheet { none, profile-new, profile-edit, blocked, trusted, coupons, users, settings }
 
-export enum Dialog { none, restart, delete, close, block-all, rename, time-limit, speed-limit }
+export enum Dialog { none, restart, delete, close, block-all, rename, time-limit, speed-limit, access }
+/// Whether a device may reach the services of this PC.
+export enum Access { off, until-stop, always }
 
 export struct Profile {
     name: string,
@@ -33,6 +35,7 @@ export struct Client {
     connected: string,
     internet-cut: bool,
     blocked: bool,
+    access: Access,
     usage: string,
     expires: string,
     speed: string,
@@ -74,6 +77,12 @@ export struct BlockedDevice {
     name: string,
 }
 
+export struct TrustedDevice {
+    mac: string,
+    name: string,
+    access: Access,
+}
+
 export struct Notice {
     id: string,
     kind: NoticeKind,
@@ -94,6 +103,7 @@ export global AppState {
     in-out property <bool> password-revealed;
     in-out property <bool> copied;
     in-out property <[BlockedDevice]> blocked;
+    in-out property <[TrustedDevice]> trusted;
     in-out property <string> running-profile;
     /// Connected to the background service: no password, and the hotspot outlives the window.
     in-out property <bool> service;
@@ -124,6 +134,7 @@ export global AppState {
 
     // input dialogs (rename, time limit, speed limit)
     in-out property <string> dialog-mac;
+    in-out property <Access> dialog-access;
     in-out property <string> dialog-input;
     in-out property <string> dialog-error;
     in-out property <[string]> dialog-presets;
@@ -146,6 +157,8 @@ export global AppState {
     callback new-profile();
     callback edit-profile();
     callback open-blocked();
+    callback open-trusted();
+    callback set-access(string, Access);
     callback close-sheet();
     callback copy-password();
     callback dismiss-notice(string);

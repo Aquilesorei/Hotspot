@@ -290,6 +290,11 @@ export component MainView inherits VerticalLayout {
                 icon: @image-url("icons/phone.svg");
                 clicked => { AppState.open-users(); }
             }
+            if AppState.phase != Phase.no-profile && AppState.trusted.length > 0: LinkCard {
+                text: "Access to this PC";
+                value: AppState.trusted.length;
+                clicked => { AppState.open-trusted(); }
+            }
             if AppState.phase != Phase.no-profile: LinkCard {
                 text: "Blocked devices";
                 value: AppState.blocked.length;

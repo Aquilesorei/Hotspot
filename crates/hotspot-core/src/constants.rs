@@ -38,6 +38,7 @@ pub(crate) const FWD_CHAIN: &str = "clients";
 pub(crate) const INPUT_CHAIN: &str = "host_input";
 pub(crate) const CUT_IFACES_SET: &str = "cut_ifaces";
 pub(crate) const CUT_MACS_SET: &str = "cut_macs";
+pub(crate) const TRUSTED_MACS_SET: &str = "trusted_macs";
 pub(crate) const USAGE_DOWN_SET: &str = "usage_down";
 pub(crate) const USAGE_UP_SET: &str = "usage_up";
 pub(crate) const DOCKER_USER: &str = "DOCKER-USER";

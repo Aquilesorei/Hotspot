@@ -1,7 +1,7 @@
 import { LineEdit } from "std-widgets.slint";
 import { Theme } from "theme.slint";
 import { Button, ButtonKind } from "components.slint";
-import { AppState, Dialog } from "state.slint";
+import { Access, AppState, Dialog } from "state.slint";
 
 export component ConfirmDialog inherits Rectangle {
     background: Theme.dark ? #00000099 : #14181C73;
@@ -16,7 +16,7 @@ export component ConfirmDialog inherits Rectangle {
         ? (AppState.dialog-count == 0 ? "This restarts the hotspot."
             : AppState.dialog-count == 1 ? "This restarts the hotspot and disconnects 1 device."
             : "This restarts the hotspot and disconnects \{AppState.dialog-count} devices.")
-        : AppState.dialog == Dialog.delete ? "This removes the profile and its list of blocked devices."
+        : AppState.dialog == Dialog.delete ? "This removes the profile and its lists of blocked devices and devices with access to this PC."
         : AppState.dialog-count == 1 ? "Closing this window stops the hotspot and disconnects 1 device."
         : "Closing this window stops the hotspot and disconnects \{AppState.dialog-count} devices.";
     property <string> confirm: AppState.dialog == Dialog.block-all ? "Block all"
@@ -58,6 +58,61 @@ export component ConfirmDialog inherits Rectangle {
                     text: root.confirm;
                     kind: AppState.dialog == Dialog.restart ? ButtonKind.primary : ButtonKind.danger;
                     clicked => { AppState.confirm-dialog(); }
+                }
+            }
+        }
+    }
+}
+
+component AccessChoice inherits Button {
+    in property <Access> access;
+    horizontal-stretch: 1;
+    kind: AppState.dialog-access == access ? ButtonKind.primary : ButtonKind.secondary;
+    clicked => {
+        AppState.dialog = Dialog.none;
+        if AppState.dialog-access != self.access {
+            AppState.set-access(AppState.dialog-mac, self.access);
+        }
+    }
+}
+
+export component AccessDialog inherits Rectangle {
+    background: Theme.dark ? #00000099 : #14181C73;
+    TouchArea { }
+    Rectangle {
+        x: 24px;
+        y: 150px;
+        width: parent.width - 48px;
+        height: box.preferred-height;
+        background: Theme.surface;
+        border-width: 1px;
+        border-color: Theme.border;
+        border-radius: 14px;
+        box := VerticalLayout {
+            padding: 20px;
+            spacing: 12px;
+            Text {
+                text: "Access to this PC";
+                color: Theme.text;
+                font-size: Theme.title;
+                font-weight: 700;
+            }
+            Text {
+                text: "Lets this device reach every service on this PC, such as SSH, shared files or databases. Turning it off also ends the connections it has open.";
+                color: Theme.text-2;
+                font-size: Theme.small;
+                wrap: word-wrap;
+            }
+            AccessChoice { text: "Off"; access: Access.off; }
+            AccessChoice { text: "Until the hotspot stops"; access: Access.until-stop; }
+            AccessChoice { text: "Always"; access: Access.always; }
+            HorizontalLayout {
+                alignment: end;
+                Button {
+                    text: "Cancel";
+                    kind: ButtonKind.secondary;
+                    small: true;
+                    clicked => { AppState.dialog = Dialog.none; }
                 }
             }
         }
