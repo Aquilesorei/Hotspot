@@ -7,6 +7,8 @@ use std::process::{Child, Stdio};
 use std::thread::sleep;
 use std::time::Instant;
 
+use ipnet::Ipv4Net;
+
 use crate::network_backend::{NetworkBackend, NftRules};
 use crate::error::{HotspotError, Result};
 use crate::models::{normalize_mac, DnsmasqArgs, PhyCaps, UplinkInfo, WifiAdapter};
@@ -243,6 +245,11 @@ impl NetworkBackend for SystemBackend {
 
     fn add_addr(&self, iface: &str, cidr: &str) -> Result<()> {
         run_unit(bin::IP, &["addr", "add", cidr, "dev", iface])
+    }
+
+    fn routes(&self) -> Result<Vec<(Ipv4Net, String)>> {
+        let out = run_ok(bin::IP, &["-j", "-4", "route", "show", "table", "all"])?;
+        parse::routes(&out.stdout).ok_or_else(|| HotspotError::command("ip route show", "unexpected output"))
     }
 
     fn enable_ip_forward(&self) -> Result<()> {

@@ -4,6 +4,8 @@ use std::sync::mpsc::Sender;
 use std::path::Path;
 use std::process::Child;
 
+use ipnet::Ipv4Net;
+
 use crate::error::Result;
 use crate::portal_http::{PageInfo, PortalRequest, PortalServer};
 use crate::models::{DnsmasqArgs, PhyCaps, UplinkInfo, WifiAdapter};
@@ -39,6 +41,9 @@ pub trait NetworkBackend {
     fn delete_ap_iface(&self, ap: &str) -> Result<()>;
     fn link_up(&self, iface: &str) -> Result<()>;
     fn add_addr(&self, iface: &str, cidr: &str) -> Result<()>;
+
+    /// IPv4 routes of every table with their interface, without default routes.
+    fn routes(&self) -> Result<Vec<(Ipv4Net, String)>>;
 
     /// Never undone: Docker or a VPN may have come to rely on it since, and there is no way to know.
     fn enable_ip_forward(&self) -> Result<()>;

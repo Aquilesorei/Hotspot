@@ -41,6 +41,12 @@ pub enum HotspotError {
     #[error("channel {channel} ({freq_mhz} MHz) is disabled in this region")]
     ChannelNotAllowedForAp { channel: u32, freq_mhz: u32 },
 
+    #[error(
+        "the hotspot network {subnet} overlaps {route}, already used on {dev}: give this profile another \
+         subnet in profiles.toml, for example subnet = \"192.168.77.0/24\""
+    )]
+    SubnetConflict { subnet: ipnet::Ipv4Net, route: ipnet::Ipv4Net, dev: String },
+
     #[error("the Wi-Fi card does not support concurrent AP+STA")]
     ConcurrentApStaUnsupported,
 

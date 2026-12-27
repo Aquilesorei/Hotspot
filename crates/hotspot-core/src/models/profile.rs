@@ -94,6 +94,9 @@ impl HotspotProfile {
         if self.subnet.prefix_len() != 24 {
             return Err(E::invalid_profile("subnet: only /24 is supported in v1"));
         }
+        if !self.subnet.network().is_private() {
+            return Err(E::invalid_profile("subnet: must be in 10.0.0.0/8, 172.16.0.0/12 or 192.168.0.0/16"));
+        }
         if self.upstream_dns.is_empty() {
             return Err(E::invalid_profile("at least one upstream DNS server is required"));
         }
@@ -379,6 +382,17 @@ mod tests {
         assert!(p("Test\nchannel=1", "motdepasse").validate().is_err());
         assert!(p("Test", "motde\npasse").validate().is_err());
         assert!(p("maison", "motdepasse").validate().is_err());
+    }
+
+    #[test]
+    fn only_private_subnets() {
+        let with = |subnet: &str| HotspotProfile { subnet: subnet.parse().unwrap(), ..p("TestHS", "motdepasse") }.validate();
+        for ok in ["10.1.2.0/24", "172.31.0.0/24", "192.168.77.0/24"] {
+            assert!(with(ok).is_ok(), "{ok}");
+        }
+        for bad in ["8.8.8.0/24", "172.32.0.0/24", "100.64.0.0/24", "127.0.0.0/24", "169.254.0.0/24"] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

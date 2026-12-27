@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use ipnet::Ipv4Net;
+
 use crate::models::{ChannelInfo, WifiAdapter};
 
 
@@ -129,6 +131,18 @@ pub fn arp_mac(table: &str, iface: &str, ip: &str) -> Option<String> {
     })
 }
 
+/// `ip -j -4 route show table all`. VPNs split the default route into 0.0.0.0/1 and 128.0.0.0/1:
+/// those count as default routes too.
+pub fn routes(json: &str) -> Option<Vec<(Ipv4Net, String)>> {
+    let routes: Vec<serde_json::Value> = serde_json::from_str(json).ok()?;
+    let parsed = routes.iter().filter_map(|r| {
+        let dst = r["dst"].as_str()?;
+        let net = dst.parse().ok().or_else(|| dst.parse::<std::net::Ipv4Addr>().ok().map(Ipv4Net::from))?;
+        Some((net, r["dev"].as_str().unwrap_or("?").to_string()))
+    });
+    Some(parsed.filter(|(net, _)| net.prefix_len() > 1).collect())
+}
+
 fn between<'a>(s: &'a str, start: &str, end: &str) -> Option<&'a str> {
     let i = s.find(start)? + start.len();
     let j = s[i..].find(end)? + i;
@@ -234,6 +248,16 @@ Wiphy phy0
         assert_eq!(arp_mac(table, "ap0", "192.168.12.100").as_deref(), Some("00:00:5e:00:53:01"));
         assert_eq!(arp_mac(table, "ap0", "192.168.12.101"), None);
         assert_eq!(arp_mac(table, "ap0", "10.0.0.1"), None);
+    }
+
+    #[test]
+    fn routes_without_the_default_ones() {
+        let json = r#"[{"dst":"default","gateway":"192.168.1.1","dev":"wlo1"},{"dst":"0.0.0.0/1","dev":"tun0"},
+            {"dst":"10.20.0.0/16","dev":"wlo1","scope":"link"},{"type":"local","dst":"172.17.0.1","dev":"docker0"},
+            {"type":"unreachable","dst":"10.99.0.0/24"}]"#;
+        let found: Vec<String> = routes(json).unwrap().iter().map(|(net, dev)| format!("{net} {dev}")).collect();
+        assert_eq!(found, ["10.20.0.0/16 wlo1", "172.17.0.1/32 docker0", "10.99.0.0/24 ?"]);
+        assert_eq!(routes("not json"), None);
     }
 
     #[test]

@@ -44,6 +44,10 @@ started outside the service. When systemd stops it, it turns the hotspot off cle
 A profile's type is fixed when it is created. Profiles are stored in `~/.config/hotspot/profiles.toml`,
 passwords included, in plain text.
 
+Devices get addresses in `192.168.12.0/24`. If that network is already in use on this computer (by the upstream
+Wi-Fi, Docker or a VPN), the hotspot refuses to start: add `subnet = "192.168.77.0/24"` to the profile in
+`profiles.toml`, or any other private `/24`.
+
 Portal coupons and sessions are stored in `/var/lib/hotspot/portal`. Names and phone numbers are erased
 30 days after a session ends.
 

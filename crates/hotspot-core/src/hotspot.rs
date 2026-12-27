@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 
 use crate::network_backend::{NetworkBackend, NftRules, PortalRules};
@@ -202,6 +203,11 @@ impl<B: NetworkBackend> Hotspot<B> {
         };
         if !caps.ap_sta {
             return Err(HotspotError::ConcurrentApStaUnsupported);
+        }
+        if let Some((route, dev)) =
+            self.backend.routes()?.into_iter().find(|(net, dev)| dev != AP && overlap(net, &p.subnet))
+        {
+            return Err(HotspotError::SubnetConflict { subnet: p.subnet, route, dev });
         }
         self.run = Some(RunState {
             uplink_iface: iface.clone(),
@@ -1018,6 +1024,10 @@ impl<B: NetworkBackend> Drop for Hotspot<B> {
     }
 }
 
+fn overlap(a: &Ipv4Net, b: &Ipv4Net) -> bool {
+    a.contains(&b.network()) || b.contains(&a.network())
+}
+
 fn capitalize(s: &str) -> String {
     let mut chars = s.chars();
     chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
@@ -1153,6 +1163,7 @@ mod tests {
         fail: Cell<Option<&'static str>>,
         freq: Cell<u32>, // 0 = uplink not connected
         iw_fails: Cell<bool>,
+        routes: RefCell<Vec<(Ipv4Net, String)>>,
         arp: RefCell<HashMap<String, String>>,
         ip_forward: Cell<bool>, // not in World: it outlives the hotspot
         docker: Option<bool>, // None = no iptables; Some(false) = no DOCKER-USER chain
@@ -1162,7 +1173,7 @@ mod tests {
 
     impl Mock {
         fn new() -> Self {
-            Self { calls: RefCell::default(), w: RefCell::default(), fail: Cell::new(None), freq: Cell::new(2427), iw_fails: Cell::new(false), arp: RefCell::default(), ip_forward: Cell::new(false), docker: Some(true), blocked: true, running: false }
+            Self { calls: RefCell::default(), w: RefCell::default(), fail: Cell::new(None), freq: Cell::new(2427), iw_fails: Cell::new(false), routes: RefCell::default(), arp: RefCell::default(), ip_forward: Cell::new(false), docker: Some(true), blocked: true, running: false }
         }
         fn failing(step: &'static str) -> Self {
             Self { fail: Cell::new(Some(step)), ..Self::new() }
@@ -1232,6 +1243,9 @@ mod tests {
         }
         fn add_addr(&self, _: &str, _: &str) -> Result<()> {
             self.hit("add_addr")
+        }
+        fn routes(&self) -> Result<Vec<(Ipv4Net, String)>> {
+            Ok(self.routes.borrow().clone())
         }
         fn enable_ip_forward(&self) -> Result<()> {
             self.hit("enable_ip_forward")?;
@@ -1471,6 +1485,23 @@ mod tests {
         let mut h = hotspot(m);
         assert!(matches!(h.start(&profile()), Err(HotspotError::ChannelNotAllowedForAp { channel: 177, freq_mhz: 5885 })));
         assert!(!h.backend().calls.borrow().contains(&"create_ap_iface".to_string()));
+    }
+
+    #[test]
+    fn subnet_already_in_use_refused_before_any_change() {
+        for (route, dev, conflict) in [
+            ("192.168.12.0/24", "wlo1", true),
+            ("192.168.0.0/16", "wlo1", true),
+            ("192.168.12.7/32", "tun0", true),
+            ("192.168.13.0/24", "wlo1", false),
+            ("192.168.12.0/24", "ap0", false),
+        ] {
+            let mut h = hotspot(Mock::new());
+            h.backend().routes.borrow_mut().push((route.parse().unwrap(), dev.into()));
+            let refused = matches!(h.start(&profile()), Err(HotspotError::SubnetConflict { .. }));
+            assert_eq!(refused, conflict, "{route} on {dev}");
+            assert!(!refused || !h.backend().calls.borrow().contains(&"create_ap_iface".to_string()));
+        }
     }
 
     #[test]
