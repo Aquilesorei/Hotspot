@@ -16,7 +16,7 @@ use crate::parse;
 use crate::portal_http::{PageInfo, PortalRequest, PortalServer};
 use crate::constants::{PORTAL_HOSTNAME, 
     bin, AP_IFACE, ARP_TABLE, CUT_IFACES_SET, CUT_MACS_SET, TRUSTED_MACS_SET, PORTAL_ALLOWED_SET, PORTAL_CHAIN, USAGE_DOWN_SET, USAGE_UP_SET, FWD_CHAIN, INPUT_CHAIN, IPV6_CHAIN, IP_FORWARD, KILL_POLL, KILL_TIMEOUT, NAT_TABLE,
-    DNSMASQ_USER, NM_ACTIVATED, NM_UNMANAGED_CONF_PATH,
+    PRIVATE_NETWORKS, DNSMASQ_USER, NM_ACTIVATED, NM_UNMANAGED_CONF_PATH,
 };
 use crate::runner::{command, run, run_ok, run_unit, run_with_input, succeeds};
 
@@ -99,6 +99,8 @@ fn nft_script(rules: &NftRules) -> String {
     add(format!("add rule ip {NAT_TABLE} {FWD_CHAIN} iifname @{CUT_IFACES_SET} drop"));
     add(format!("add rule ip {NAT_TABLE} {FWD_CHAIN} ether saddr @{CUT_MACS_SET} drop"));
     if let Some(portal) = &rules.portal {
+        // DNS, DHCP and the portal page go through input, not forward
+        add(format!("add rule ip {NAT_TABLE} {FWD_CHAIN} iifname {AP_IFACE} ip daddr {{ {PRIVATE_NETWORKS} }} drop"));
         add(format!("add set ip {NAT_TABLE} {PORTAL_ALLOWED_SET} {{ type ether_addr; }}"));
         if !portal.allowed.is_empty() {
             add(format!("add element ip {NAT_TABLE} {PORTAL_ALLOWED_SET} {{ {} }}", portal.allowed.join(", ")));
@@ -485,6 +487,14 @@ mod tests {
             assert!(!has_our_tables(&format!("table inet firewalld\ntable {family} hsnat\n")));
             assert!(nft_remove_script().contains(&format!("add table {family} hsnat\ndelete table {family} hsnat\n")));
         }
+    }
+
+    #[test]
+    fn portal_guests_never_reach_private_networks() {
+        let private = "clients iifname ap0 ip daddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10 } drop\n";
+        let portal = script(Some(PortalRules { allowed: vec!["00:00:5e:00:53:01".into()], server: None }));
+        assert!(portal.find(private).unwrap() < portal.find("ether saddr != @portal_allowed drop").unwrap());
+        assert!(!script(None).contains("ip daddr {"));
     }
 
     #[test]

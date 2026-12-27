@@ -36,6 +36,8 @@ pub(crate) const AP_IFACE: &str = "ap0";
 pub(crate) const FIREWALLD_ZONE: &str = "trusted";
 pub(crate) const NAT_TABLE: &str = "hsnat";
 pub(crate) const FWD_CHAIN: &str = "clients";
+/// Private, link-local and carrier NAT networks: closed to the guests of a portal.
+pub(crate) const PRIVATE_NETWORKS: &str = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10";
 /// In our `ip6` table.
 pub(crate) const IPV6_CHAIN: &str = "block";
 pub(crate) const INPUT_CHAIN: &str = "host_input";

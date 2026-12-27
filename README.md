@@ -104,7 +104,9 @@ a leading apostrophe (`'+919876543210`), so that a spreadsheet shows them as tex
 - **Containers and virtual machines** on this computer: no, even on ports published by Docker.
 - **IPv6**: none, neither to this computer nor to the internet, even for a device you give access.
 - **Each other**: yes on a standard network, no on a portal network.
-- **The upstream private network** (its router, other machines on it): yes, like internet access.
+- **The upstream private network** (its router, other machines on it): yes on a standard network, like internet
+  access. No on a portal network, even with a coupon: every private address (`10.0.0.0/8`, `172.16.0.0/12`,
+  `192.168.0.0/16`, `169.254.0.0/16`, `100.64.0.0/10`) is blocked.
 
 ### Giving a device access to this computer
 
