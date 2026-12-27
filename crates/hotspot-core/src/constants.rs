@@ -98,6 +98,8 @@ pub(crate) const PASSPHRASE_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJ
 // Timeouts and limits
 pub(crate) const TICK: Duration = Duration::from_secs(2);
 pub(crate) const HOSTAPD_TIMEOUT: Duration = Duration::from_secs(10);
+/// Created by the dnsmasq package.
+pub(crate) const DNSMASQ_USER: &str = "dnsmasq";
 /// `NM_DEVICE_STATE_ACTIVATED`: the interface is fully connected.
 pub(crate) const NM_ACTIVATED: u32 = 100;
 /// Consecutive ticks where NetworkManager says "not connected" before declaring the upstream

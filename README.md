@@ -18,6 +18,8 @@ sudo dnf install hostapd dnsmasq iw iproute iproute-tc nftables iptables-nft fir
   NetworkManager procps-ng polkit libnotify wl-clipboard
 ```
 
+dnsmasq runs as the `dnsmasq` user created by its package, and ignores `/etc/dnsmasq.conf`.
+
 ## Install
 
 ```bash

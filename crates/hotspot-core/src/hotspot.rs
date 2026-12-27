@@ -1691,7 +1691,8 @@ mod tests {
 
         on_dnsmasq_line(&mut live, "dnsmasq-dhcp: 292180383 DHCPREQUEST(ap0) 192.168.12.100 00:00:5e:00:53:02");
         on_dnsmasq_line(&mut live, "dnsmasq-dhcp: 292180383 DHCPACK(ap0) 192.168.12.100 00:00:5e:00:53:02 pop-os");
-        on_dnsmasq_line(&mut live, "dnsmasq-dhcp: 292180384 DHCPACK(ap0) 192.168.12.101 aa:bb:cc:dd:ee:ff");
+        // with --log-facility=-, lines start with a pid, and sometimes a date
+        on_dnsmasq_line(&mut live, "Dec 27 14:11:36 dnsmasq-dhcp[4243]: 292180384 DHCPACK(ap0) 192.168.12.101 aa:bb:cc:dd:ee:ff");
         // .100 goes to a new device: the old owner loses it
         on_dnsmasq_line(&mut live, "dnsmasq-dhcp: 292180385 DHCPACK(ap0) 192.168.12.100 de:ad:be:ef:00:01");
         assert!(!live.leases.contains_key("00:00:5e:00:53:02"));

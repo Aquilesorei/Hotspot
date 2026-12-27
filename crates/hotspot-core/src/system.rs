@@ -14,7 +14,7 @@ use crate::parse;
 use crate::portal_http::{PageInfo, PortalRequest, PortalServer};
 use crate::constants::{PORTAL_HOSTNAME, 
     bin, AP_IFACE, ARP_TABLE, CUT_IFACES_SET, CUT_MACS_SET, PORTAL_ALLOWED_SET, PORTAL_CHAIN, USAGE_DOWN_SET, USAGE_UP_SET, DHCP_LEASE, FWD_CHAIN, INPUT_CHAIN, IP_FORWARD, KILL_POLL, KILL_TIMEOUT, NAT_TABLE,
-    NM_ACTIVATED, NM_UNMANAGED_CONF_PATH,
+    DNSMASQ_USER, NM_ACTIVATED, NM_UNMANAGED_CONF_PATH,
 };
 use crate::runner::{command, run, run_ok, run_unit, succeeds};
 
@@ -87,6 +87,31 @@ fn nat_steps(uplink: &str) -> Vec<Vec<String>> {
         &["add", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", AP_IFACE, "drop"],
     ];
     steps.iter().map(|step| step.iter().map(|arg| arg.to_string()).collect()).collect()
+}
+
+fn dnsmasq_args(a: &DnsmasqArgs) -> Vec<String> {
+    let mut args = vec![
+        // not --no-daemon: that debug mode never leaves root
+        "--keep-in-foreground".to_string(),
+        "--log-facility=-".into(),
+        // the system configuration could set the user back to root
+        "--conf-file=/dev/null".into(),
+        // dnsmasq opens the lease file, then switches user and keeps it open: it never needs
+        // access to our root-only directory
+        format!("--user={DNSMASQ_USER}"),
+        format!("--group={DNSMASQ_USER}"),
+        "--pid-file".into(), // no pid file
+        format!("--interface={}", a.iface),
+        "--bind-interfaces".into(),
+        "--except-interface=lo".into(),
+        format!("--dhcp-range={},{},{DHCP_LEASE}", a.range_start, a.range_end),
+        format!("--dhcp-leasefile={}", a.leasefile.display()),
+        "--no-resolv".into(),
+        "--log-dhcp".into(),
+    ];
+    args.extend(a.upstream_dns.iter().map(|d| format!("--server={d}")));
+    args.extend(a.portal_gateway.map(|g| format!("--address=/{PORTAL_HOSTNAME}/{g}")));
+    args
 }
 
 /// `UplinkNotConnected` only when NetworkManager says so: the caller tears the hotspot down on it.
@@ -320,20 +345,7 @@ impl NetworkBackend for SystemBackend {
     }
 
     fn spawn_dnsmasq(&self, a: &DnsmasqArgs) -> Result<Child> {
-        // --no-daemon: the only tested option; logs to stderr
-        let mut args = vec![
-            "--no-daemon".to_string(),
-            format!("--interface={}", a.iface),
-            "--bind-interfaces".into(),
-            "--except-interface=lo".into(),
-            format!("--dhcp-range={},{},{DHCP_LEASE}", a.range_start, a.range_end),
-            format!("--dhcp-leasefile={}", a.leasefile.display()),
-            "--no-resolv".into(),
-            "--log-dhcp".into(),
-        ];
-        args.extend(a.upstream_dns.iter().map(|d| format!("--server={d}")));
-        args.extend(a.portal_gateway.map(|g| format!("--address=/{PORTAL_HOSTNAME}/{g}")));
-        spawn(bin::DNSMASQ, &args)
+        spawn(bin::DNSMASQ, &dnsmasq_args(a))
     }
 
     fn is_running(&self, pid: u32, name: &str) -> bool {
@@ -367,6 +379,7 @@ impl NetworkBackend for SystemBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::HotspotProfile;
 
     #[test]
     fn clients_are_only_forwarded_to_the_uplink() {
@@ -385,6 +398,16 @@ mod tests {
             assert!(matches!(nm_active_connection("wlo1", &out), Err(HotspotError::UplinkNotConnected(_))));
         }
         assert!(matches!(nm_active_connection("wlo1", ""), Err(HotspotError::CommandFailed { .. })));
+    }
+
+    #[test]
+    fn dnsmasq_never_stays_root() {
+        let profile = HotspotProfile::new_portal("cafe", "Cafe");
+        let args = dnsmasq_args(&DnsmasqArgs::new(&profile, "ap0", Path::new("/run/x")));
+        for wanted in ["--keep-in-foreground", "--user=dnsmasq", "--conf-file=/dev/null", "--dhcp-leasefile=/run/x/dnsmasq.leases"] {
+            assert!(args.iter().any(|a| a == wanted), "{wanted}");
+        }
+        assert!(!args.iter().any(|a| a == "--no-daemon"));
     }
 
     #[test]
