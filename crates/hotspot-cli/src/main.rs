@@ -130,7 +130,7 @@ fn read_passphrase() -> anyhow::Result<String> {
     }
     let mut ask = |prompt: &str| -> anyhow::Result<String> {
         eprint!("{prompt}");
-        // ponytail: after Ctrl+C here, only the shell turns echo back on; use rpassword if one doesn't
+        // after Ctrl+C here, only the shell turns echo back on; use rpassword if one doesn't
         echo(false)?;
         let line = first_line(&mut stdin);
         echo(true)?;
