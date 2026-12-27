@@ -56,6 +56,15 @@ To remove a guest, the app offers two actions. **Sign out** ends their session, 
 by changing their device's MAC address. **Sign out, revoke coupon** prevents that, and signs out every device using
 that coupon.
 
+### What the portal can't prevent
+
+A portal network is open, so anyone nearby can read the MAC addresses in use and copy the one of a guest who has
+access. The hotspot can't tell the two devices apart: the copy gets internet on that guest's coupon, and per-device
+limits and blocking apply to both. A blocked or limited device can also come back with a new MAC address.
+Traffic isn't encrypted by the Wi-Fi either: only HTTPS and similar protocols protect it.
+
+There is no complete fix without a password per guest. If this matters to you, use a standard profile.
+
 ### Guests' personal data
 
 Portal coupons and sessions are stored in `/var/lib/hotspot/portal`, in files only root can read. Members of the
