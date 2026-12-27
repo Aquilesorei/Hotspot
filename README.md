@@ -5,9 +5,7 @@ Share your Wi-Fi as a hotspot from the same card, on Linux.
 It works while NetworkManager, firewalld and Docker are running, and it comes back by itself when the upstream Wi-Fi
 changes channel or drops.
 
-<!-- Uncomment once docs/screenshot.png exists:
-![The Hotspot app](docs/screenshot.png)
--->
+<img src="docs/screenshot.png" alt="The Hotspot app, with one device connected" width="400">
 
 ## Features
 
