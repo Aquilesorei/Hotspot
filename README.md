@@ -28,6 +28,9 @@ dnsmasq runs as the `dnsmasq` user created by its package, and ignores `/etc/dns
 ./install.sh --uninstall
 ```
 
+Without the service, closing the app stops the hotspot, unless your desktop has a system tray: the app then stays
+there, and quitting it from the tray stops the hotspot.
+
 After `--service`, log out and back in once so your account joins the `hotspot` group.
 Reinstalling restarts the service, which stops a running hotspot. To update an existing service, run
 `./install.sh --service` again: without the option, the service file is not updated.

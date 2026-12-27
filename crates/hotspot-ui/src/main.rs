@@ -661,13 +661,28 @@ fn on_exit(app: &MainWindow, run: u64, code: Option<i32>, stderr: String) {
         return;
     }
     let state = app.global::<AppState>();
-    let cancelled = state.get_phase() == Phase::Authorizing && code.is_some_and(|c| PKEXEC_DENIED.contains(&c));
-    if state.get_busy() && !cancelled && !ui(|u| u.failure_shown) {
+    if let Some(title) = exit_error(state.get_phase(), code, ui(|u| u.failure_shown)) {
         let details = stderr.trim().trim_start_matches("Error: ");
         let details = if details.is_empty() { "hotspot-cli exited unexpectedly" } else { details };
-        push_notice(app, "failed", NoticeKind::Error, "Couldn't start the hotspot", details, true);
+        push_notice(app, "failed", NoticeKind::Error, title, details, true);
+        notify(title, details);
     }
     handle_stopped(app);
+}
+
+/// The error to show when hotspot-cli exits without a "stopped" event, if any.
+fn exit_error(phase: Phase, code: Option<i32>, failure_shown: bool) -> Option<&'static str> {
+    match phase {
+        Phase::Authorizing if code.is_some_and(|c| PKEXEC_DENIED.contains(&c)) => None,
+        Phase::Authorizing | Phase::Starting => (!failure_shown).then_some("Couldn't start the hotspot"),
+        Phase::Running | Phase::Waiting => Some("The hotspot stopped unexpectedly"),
+        Phase::NoProfile | Phase::Stopped | Phase::Stopping => None,
+    }
+}
+
+/// With the service, the hotspot goes on without this window.
+fn closing_disconnects(phase: Phase, devices: usize, service: bool) -> bool {
+    phase == Phase::Running && devices > 0 && !service
 }
 
 fn handle_stopped(app: &MainWindow) {
@@ -1483,7 +1498,7 @@ fn main() -> Result<(), slint::PlatformError> {
             if state.get_tray() {
                 // the tray icon brings the window back; without the service, this process keeps the hotspot
                 CloseRequestResponse::HideWindow
-            } else if state.get_phase() == Phase::Running && devices > 0 {
+            } else if closing_disconnects(state.get_phase(), devices, state.get_service()) {
                 state.set_dialog_count(devices as i32);
                 state.set_dialog(Dialog::Close);
                 CloseRequestResponse::KeepWindowShown
@@ -1597,6 +1612,27 @@ fn main() -> Result<(), slint::PlatformError> {
 
 #[cfg(test)]
 mod tests {
+    use super::Phase;
+
+    #[test]
+    fn unexpected_exits_are_always_reported() {
+        let denied = super::PKEXEC_DENIED.first().copied();
+        assert_eq!(super::exit_error(Phase::Authorizing, denied, false), None);
+        assert!(super::exit_error(Phase::Starting, Some(1), false).is_some());
+        assert_eq!(super::exit_error(Phase::Starting, Some(1), true), None);
+        // an earlier command that failed must not hide it
+        assert!(super::exit_error(Phase::Running, Some(1), true).is_some());
+        assert!(super::exit_error(Phase::Waiting, None, false).is_some());
+        assert_eq!(super::exit_error(Phase::Stopping, Some(0), false), None);
+    }
+
+    #[test]
+    fn closing_only_asks_when_it_stops_the_hotspot() {
+        assert!(super::closing_disconnects(Phase::Running, 1, false));
+        assert!(!super::closing_disconnects(Phase::Running, 1, true));
+        assert!(!super::closing_disconnects(Phase::Running, 0, false));
+    }
+
     #[test]
     fn csv_cells_never_become_formulas() {
         assert_eq!(super::csv_field("Rao, \"Asha\""), r#""Rao, ""Asha""""#);
