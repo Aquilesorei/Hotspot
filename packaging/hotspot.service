@@ -5,8 +5,8 @@ Wants=NetworkManager.service
 
 [Service]
 ExecStart=/usr/local/bin/hotspot-cli daemon
-# SIGTERM would kill the engine before it cleans up: tear the hotspot down first
-ExecStop=/usr/local/bin/hotspot-cli stop
+# SIGTERM to the daemon only: it stops hostapd and dnsmasq itself, then undoes the network changes
+KillMode=mixed
 Restart=on-failure
 
 [Install]

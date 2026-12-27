@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context;
 use hotspot_core::{Command, Hotspot, HotspotProfile, HotspotState, CONTROL_SOCKET, SERVICE_GROUP};
 use serde_json::{json, Value};
+use tokio::signal::unix::{signal, SignalKind};
 
 const TICK: Duration = Duration::from_secs(2);
 /// Portal pages wait for the engine's answer: it is checked this often while running.
@@ -25,15 +26,21 @@ const PURGE_EVERY: Duration = Duration::from_secs(3600);
 enum Msg {
     Connected(UnixStream),
     Line(String),
+    ListenerStopped,
+    Terminate,
 }
 
-
 pub fn run() -> anyhow::Result<()> {
+    let (tx, rx) = mpsc::channel();
+    forward_sigterm(tx.clone())?;
+    // left behind by a crash or a kill -9
+    let mut hotspot = Hotspot::system();
+    hotspot.recover()?;
+
     let _ = fs::remove_file(CONTROL_SOCKET);
     let listener = UnixListener::bind(CONTROL_SOCKET).with_context(|| format!("bind {CONTROL_SOCKET}"))?;
     restrict_socket()?;
 
-    let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for stream in listener.incoming().map_while(Result::ok) {
             let Ok(reader) = stream.try_clone() else { continue };
@@ -47,9 +54,9 @@ pub fn run() -> anyhow::Result<()> {
                 }
             });
         }
+        let _ = tx.send(Msg::ListenerStopped);
     });
 
-    let mut hotspot = Hotspot::system();
     let mut clients: Vec<UnixStream> = Vec::new();
     let mut running_profile: Option<String> = None;
     let mut last_tick = Instant::now();
@@ -74,8 +81,13 @@ pub fn run() -> anyhow::Result<()> {
                 }
             }
             Ok(Msg::Line(line)) => out.extend(handle_line(&mut hotspot, &mut running_profile, &line)),
+            Ok(Msg::Terminate) => {
+                hotspot.stop()?;
+                let _ = fs::remove_file(CONTROL_SOCKET);
+                return Ok(());
+            }
             Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => anyhow::bail!("socket listener stopped"),
+            Ok(Msg::ListenerStopped) | Err(RecvTimeoutError::Disconnected) => anyhow::bail!("socket listener stopped"),
         }
         if hotspot.status().state.is_on() {
             if last_tick.elapsed() >= TICK {
@@ -99,6 +111,19 @@ pub fn run() -> anyhow::Result<()> {
             clients.retain_mut(|c| writeln!(c, "{event}").is_ok());
         }
     }
+}
+
+/// systemd stops the service with SIGTERM, which would otherwise kill it before it cleans up.
+fn forward_sigterm(tx: mpsc::Sender<Msg>) -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build()?;
+    let mut sigterm = {
+        let _guard = runtime.enter();
+        signal(SignalKind::terminate())?
+    };
+    std::thread::spawn(move || {
+        while runtime.block_on(sigterm.recv()).is_some() && tx.send(Msg::Terminate).is_ok() {}
+    });
+    Ok(())
 }
 
 fn handle_line(hotspot: &mut Hotspot<hotspot_core::SystemBackend>, running: &mut Option<String>, line: &str) -> Vec<Value> {
@@ -171,4 +196,18 @@ fn restrict_socket() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sigterm_becomes_a_message_instead_of_killing_the_process() {
+        let (tx, rx) = mpsc::channel();
+        forward_sigterm(tx).unwrap();
+        let pid = std::process::id().to_string();
+        assert!(std::process::Command::new("kill").args(["-TERM", &pid]).status().unwrap().success());
+        assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Ok(Msg::Terminate)));
+    }
 }

@@ -29,7 +29,11 @@ dnsmasq runs as the `dnsmasq` user created by its package, and ignores `/etc/dns
 ```
 
 After `--service`, log out and back in once so your account joins the `hotspot` group.
-Reinstalling restarts the service, which stops a running hotspot.
+Reinstalling restarts the service, which stops a running hotspot. To update an existing service, run
+`./install.sh --service` again: without the option, the service file is not updated.
+
+When the service starts, it first cleans up what a crash may have left behind. This also stops a hotspot
+started outside the service. When systemd stops it, it turns the hotspot off cleanly.
 
 ## Profiles
 
