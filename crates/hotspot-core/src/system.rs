@@ -7,7 +7,7 @@ use std::process::{Child, Stdio};
 use std::thread::sleep;
 use std::time::Instant;
 
-use crate::network_backend::NetworkBackend;
+use crate::network_backend::{NetworkBackend, NftRules};
 use crate::error::{HotspotError, Result};
 use crate::models::{DnsmasqArgs, PhyCaps, UplinkInfo, WifiAdapter};
 use crate::parse;
@@ -16,7 +16,7 @@ use crate::constants::{PORTAL_HOSTNAME,
     bin, AP_IFACE, ARP_TABLE, CUT_IFACES_SET, CUT_MACS_SET, PORTAL_ALLOWED_SET, PORTAL_CHAIN, USAGE_DOWN_SET, USAGE_UP_SET, DHCP_LEASE, FWD_CHAIN, INPUT_CHAIN, IP_FORWARD, KILL_POLL, KILL_TIMEOUT, NAT_TABLE,
     DNSMASQ_USER, NM_ACTIVATED, NM_UNMANAGED_CONF_PATH,
 };
-use crate::runner::{command, run, run_ok, run_unit, succeeds};
+use crate::runner::{command, run, run_ok, run_unit, run_with_input, succeeds};
 
 pub struct SystemBackend;
 
@@ -53,40 +53,64 @@ fn install_unmanaged_conf(conf_path: &Path) -> Result<bool> {
     Ok(true)
 }
 
-/// The `nft` commands that build our table, one argument list each.
-fn nat_steps(uplink: &str) -> Vec<Vec<String>> {
-    let cut_ifaces = format!("@{CUT_IFACES_SET}");
-    let cut_macs = format!("@{CUT_MACS_SET}");
-    let usage_down = format!("@{USAGE_DOWN_SET}");
-    let usage_up = format!("@{USAGE_UP_SET}");
-    let steps: [&[&str]; 19] = [
-        &["add", "table", "ip", NAT_TABLE],
-        &["add", "chain", "ip", NAT_TABLE, "post", "{ type nat hook postrouting priority 100; }"],
-        &["add", "rule", "ip", NAT_TABLE, "post", "oifname", uplink, "masquerade"],
-        &["add", "set", "ip", NAT_TABLE, CUT_IFACES_SET, "{ type ifname; }"],
-        &["add", "set", "ip", NAT_TABLE, CUT_MACS_SET, "{ type ether_addr; }"],
-        // a drop in any forward chain is final, even if Docker's chain accepts
-        &["add", "chain", "ip", NAT_TABLE, FWD_CHAIN, "{ type filter hook forward priority 0; }"],
-        // ports published by Docker (and other bridges) are reached through forward, not input:
-        // the filter in host_input never sees that traffic
-        &["add", "rule", "ip", NAT_TABLE, FWD_CHAIN, "iifname", AP_IFACE, "oifname", "!=", uplink, "drop"],
-        &["add", "rule", "ip", NAT_TABLE, FWD_CHAIN, "iifname", &cut_ifaces, "drop"],
-        &["add", "rule", "ip", NAT_TABLE, FWD_CHAIN, "ether", "saddr", &cut_macs, "drop"],
-        // after the drops, so cut traffic isn't counted
-        &["add", "set", "ip", NAT_TABLE, USAGE_DOWN_SET, "{ type ipv4_addr; size 65535; flags dynamic; }"],
-        &["add", "set", "ip", NAT_TABLE, USAGE_UP_SET, "{ type ipv4_addr; size 65535; flags dynamic; }"],
-        &["add", "rule", "ip", NAT_TABLE, FWD_CHAIN, "oifname", AP_IFACE, "update", &usage_down, "{ ip daddr counter }"],
-        &["add", "rule", "ip", NAT_TABLE, FWD_CHAIN, "iifname", AP_IFACE, "update", &usage_up, "{ ip saddr counter }"],
-        // clients may only reach DHCP and DNS on this computer: the firewalld zone `trusted`
-        // would otherwise expose every local service (SSH, dev servers…)
-        &["add", "chain", "ip", NAT_TABLE, INPUT_CHAIN, "{ type filter hook input priority 0; }"],
-        &["add", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", AP_IFACE, "ct", "state", "established,related", "accept"],
-        &["add", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", AP_IFACE, "udp", "dport", "{ 53, 67 }", "accept"],
-        &["add", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", AP_IFACE, "tcp", "dport", "53", "accept"],
-        &["add", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", AP_IFACE, "icmp", "type", "echo-request", "accept"],
-        &["add", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", AP_IFACE, "drop"],
-    ];
-    steps.iter().map(|step| step.iter().map(|arg| arg.to_string()).collect()).collect()
+/// Input for `nft -f`, which applies all of it or nothing.
+fn nft_script(rules: &NftRules) -> String {
+    let uplink = &rules.uplink;
+    let mut script = String::new();
+    let mut add = |line: String| script.push_str(&(line + "\n"));
+    // `delete` fails on a missing table, and would cancel everything else
+    add(format!("add table ip {NAT_TABLE}"));
+    add(format!("delete table ip {NAT_TABLE}"));
+    add(format!("add table ip {NAT_TABLE}"));
+
+    add(format!("add chain ip {NAT_TABLE} post {{ type nat hook postrouting priority 100; }}"));
+    add(format!("add rule ip {NAT_TABLE} post oifname {uplink} masquerade"));
+
+    add(format!("add set ip {NAT_TABLE} {CUT_IFACES_SET} {{ type ifname; }}"));
+    add(format!("add set ip {NAT_TABLE} {CUT_MACS_SET} {{ type ether_addr; }}"));
+    if rules.cut_all {
+        add(format!("add element ip {NAT_TABLE} {CUT_IFACES_SET} {{ \"{AP_IFACE}\" }}"));
+    }
+    if !rules.cut_macs.is_empty() {
+        add(format!("add element ip {NAT_TABLE} {CUT_MACS_SET} {{ {} }}", rules.cut_macs.join(", ")));
+    }
+
+    // a drop in any forward chain is final, even if Docker's chain accepts
+    add(format!("add chain ip {NAT_TABLE} {FWD_CHAIN} {{ type filter hook forward priority 0; }}"));
+    // ports published by Docker (and other bridges) are reached through forward, not input:
+    // the filter in host_input never sees that traffic
+    add(format!("add rule ip {NAT_TABLE} {FWD_CHAIN} iifname {AP_IFACE} oifname != {uplink} drop"));
+    add(format!("add rule ip {NAT_TABLE} {FWD_CHAIN} iifname @{CUT_IFACES_SET} drop"));
+    add(format!("add rule ip {NAT_TABLE} {FWD_CHAIN} ether saddr @{CUT_MACS_SET} drop"));
+    if let Some(portal) = &rules.portal {
+        add(format!("add set ip {NAT_TABLE} {PORTAL_ALLOWED_SET} {{ type ether_addr; }}"));
+        if !portal.allowed.is_empty() {
+            add(format!("add element ip {NAT_TABLE} {PORTAL_ALLOWED_SET} {{ {} }}", portal.allowed.join(", ")));
+        }
+        add(format!("add rule ip {NAT_TABLE} {FWD_CHAIN} iifname {AP_IFACE} ether saddr != @{PORTAL_ALLOWED_SET} drop"));
+    }
+    // after the drops, so cut traffic isn't counted
+    add(format!("add set ip {NAT_TABLE} {USAGE_DOWN_SET} {{ type ipv4_addr; size 65535; flags dynamic; }}"));
+    add(format!("add set ip {NAT_TABLE} {USAGE_UP_SET} {{ type ipv4_addr; size 65535; flags dynamic; }}"));
+    add(format!("add rule ip {NAT_TABLE} {FWD_CHAIN} oifname {AP_IFACE} update @{USAGE_DOWN_SET} {{ ip daddr counter }}"));
+    add(format!("add rule ip {NAT_TABLE} {FWD_CHAIN} iifname {AP_IFACE} update @{USAGE_UP_SET} {{ ip saddr counter }}"));
+
+    // clients may only reach DHCP, DNS and the portal on this computer: the firewalld zone
+    // `trusted` would otherwise expose every local service (SSH, dev servers…)
+    add(format!("add chain ip {NAT_TABLE} {INPUT_CHAIN} {{ type filter hook input priority 0; }}"));
+    add(format!("add rule ip {NAT_TABLE} {INPUT_CHAIN} iifname {AP_IFACE} ct state established,related accept"));
+    add(format!("add rule ip {NAT_TABLE} {INPUT_CHAIN} iifname {AP_IFACE} udp dport {{ 53, 67 }} accept"));
+    add(format!("add rule ip {NAT_TABLE} {INPUT_CHAIN} iifname {AP_IFACE} tcp dport 53 accept"));
+    add(format!("add rule ip {NAT_TABLE} {INPUT_CHAIN} iifname {AP_IFACE} icmp type echo-request accept"));
+    if let Some(server) = rules.portal.as_ref().and_then(|p| p.server) {
+        add(format!("add rule ip {NAT_TABLE} {INPUT_CHAIN} iifname {AP_IFACE} tcp dport {} accept", server.port()));
+        add(format!("add chain ip {NAT_TABLE} {PORTAL_CHAIN} {{ type nat hook prerouting priority dstnat; }}"));
+        // http://<gateway>/ shows signed-in devices their time left
+        add(format!("add rule ip {NAT_TABLE} {PORTAL_CHAIN} iifname {AP_IFACE} ip daddr {} tcp dport 80 dnat to {server}", server.ip()));
+        add(format!("add rule ip {NAT_TABLE} {PORTAL_CHAIN} iifname {AP_IFACE} ether saddr != @{PORTAL_ALLOWED_SET} tcp dport 80 dnat to {server}"));
+    }
+    add(format!("add rule ip {NAT_TABLE} {INPUT_CHAIN} iifname {AP_IFACE} drop"));
+    script
 }
 
 fn dnsmasq_args(a: &DnsmasqArgs) -> Vec<String> {
@@ -219,9 +243,8 @@ impl NetworkBackend for SystemBackend {
             .map(|o| o.stdout.trim().to_string())
     }
 
-    fn nft_install_nat(&self, uplink: &str) -> Result<()> {
-        let _ = run(bin::NFT, &["delete", "table", "ip", NAT_TABLE]);
-        nat_steps(uplink).iter().try_for_each(|step| fw_run(bin::NFT, &step.iter().map(String::as_str).collect::<Vec<_>>()))
+    fn nft_install(&self, rules: &NftRules) -> Result<()> {
+        run_with_input(bin::NFT, &["-f", "-"], &nft_script(rules)).map_err(|e| HotspotError::firewall(bin::NFT, e))
     }
 
     fn nft_remove_nat(&self) -> Result<()> {
@@ -234,24 +257,6 @@ impl NetworkBackend for SystemBackend {
 
     fn nft_cut_mac(&self, mac: &str, cut: bool) -> Result<()> {
         nft_set_element(CUT_MACS_SET, mac, cut)
-    }
-
-    fn nft_install_portal(&self, ap: &str, gateway: &str, port: u16) -> Result<()> {
-        let allowed = format!("@{PORTAL_ALLOWED_SET}");
-        let target = format!("{gateway}:{port}");
-        let port = port.to_string();
-        let steps: [&[&str]; 6] = [
-            &["add", "set", "ip", NAT_TABLE, PORTAL_ALLOWED_SET, "{ type ether_addr; }"],
-            &["add", "chain", "ip", NAT_TABLE, PORTAL_CHAIN, "{ type nat hook prerouting priority dstnat; }"],
-            // http://<gateway>/ shows signed-in devices their time left
-            &["add", "rule", "ip", NAT_TABLE, PORTAL_CHAIN, "iifname", ap, "ip", "daddr", gateway, "tcp", "dport", "80", "dnat", "to", &target],
-            &["add", "rule", "ip", NAT_TABLE, PORTAL_CHAIN, "iifname", ap, "ether", "saddr", "!=", &allowed, "tcp", "dport", "80",
-                "dnat", "to", &target],
-            &["add", "rule", "ip", NAT_TABLE, FWD_CHAIN, "iifname", ap, "ether", "saddr", "!=", &allowed, "drop"],
-            // insert, not add: host_input ends with a drop for everything else from ap0
-            &["insert", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", ap, "tcp", "dport", &port, "accept"],
-        ];
-        steps.iter().try_for_each(|args| fw_run(bin::NFT, args))
     }
 
     fn nft_portal_allow(&self, mac: &str, allow: bool) -> Result<()> {
@@ -376,13 +381,36 @@ impl NetworkBackend for SystemBackend {
 mod tests {
     use super::*;
     use crate::models::HotspotProfile;
+    use crate::network_backend::PortalRules;
+
+    fn script(portal: Option<PortalRules>) -> String {
+        nft_script(&NftRules { uplink: "wlo1".into(), cut_all: true, cut_macs: vec!["aa:bb:cc:dd:ee:ff".into()], portal })
+    }
 
     #[test]
     fn clients_are_only_forwarded_to_the_uplink() {
-        let steps: Vec<String> = nat_steps("wlo1").iter().map(|step| step.join(" ")).collect();
-        let forward: Vec<&String> = steps.iter().filter(|s| s.starts_with("add rule ip hsnat clients")).collect();
+        let script = script(None);
+        let forward: Vec<&str> = script.lines().filter(|l| l.starts_with("add rule ip hsnat clients")).collect();
         assert_eq!(forward[0], "add rule ip hsnat clients iifname ap0 oifname != wlo1 drop");
-        assert!(!forward.iter().any(|s| s.contains("accept")));
+        assert!(!forward.iter().any(|l| l.contains("accept")));
+        assert!(script.contains("add element ip hsnat cut_ifaces { \"ap0\" }\n"));
+        assert!(script.contains("add element ip hsnat cut_macs { aa:bb:cc:dd:ee:ff }\n"));
+        assert!(!script.contains("portal"));
+    }
+
+    #[test]
+    fn portal_is_closed_before_its_server_runs() {
+        let blocked = "clients iifname ap0 ether saddr != @portal_allowed drop\n";
+        let closed = script(Some(PortalRules { allowed: vec![], server: None }));
+        assert!(closed.contains(blocked) && !closed.contains("dnat"));
+
+        let server = Some("192.168.12.1:8080".parse().unwrap());
+        let open = script(Some(PortalRules { allowed: vec!["00:00:5e:00:53:01".into()], server }));
+        assert!(open.contains(blocked) && open.contains("add element ip hsnat portal_allowed { 00:00:5e:00:53:01 }\n"));
+        assert!(open.contains("tcp dport 80 dnat to 192.168.12.1:8080\n"));
+        // everything else from ap0 stays dropped, after the portal's port was accepted
+        assert!(open.contains("host_input iifname ap0 tcp dport 8080 accept\n"));
+        assert!(open.ends_with("host_input iifname ap0 drop\n"));
     }
 
     #[test]

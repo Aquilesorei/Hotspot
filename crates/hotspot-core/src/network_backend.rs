@@ -8,6 +8,20 @@ use crate::error::Result;
 use crate::portal_http::{PageInfo, PortalRequest, PortalServer};
 use crate::models::{DnsmasqArgs, PhyCaps, UplinkInfo, WifiAdapter};
 
+pub struct NftRules {
+    pub uplink: String,
+    pub cut_all: bool,
+    pub cut_macs: Vec<String>,
+    pub portal: Option<PortalRules>,
+}
+
+/// Devices not in `allowed` only reach DHCP, DNS and the portal.
+pub struct PortalRules {
+    pub allowed: Vec<String>,
+    /// Where their HTTP goes; `None` until the web server runs.
+    pub server: Option<SocketAddr>,
+}
+
 pub trait NetworkBackend {
     fn detect_wifi_iface(&self) -> Result<String>;
     fn uplink_info(&self, iface: &str) -> Result<UplinkInfo>;
@@ -33,16 +47,14 @@ pub trait NetworkBackend {
     fn firewalld_add_iface(&self, zone: &str, iface: &str) -> Result<()>;
     fn firewalld_remove_iface(&self, zone: &str, iface: &str) -> Result<()>;
     fn firewalld_zone_of(&self, iface: &str) -> Option<String>;
-    fn nft_install_nat(&self, uplink: &str) -> Result<()>;
+    /// Replaces our whole table in one transaction: all the rules, or the previous table.
+    fn nft_install(&self, rules: &NftRules) -> Result<()>;
     fn nft_remove_nat(&self) -> Result<()>;
     /// Drops forwarded traffic coming from `iface` (every client).
     fn nft_cut_iface(&self, iface: &str, cut: bool) -> Result<()>;
     /// Drops forwarded traffic from one client. `mac` must be normalized.
     fn nft_cut_mac(&self, mac: &str, cut: bool) -> Result<()>;
     fn nft_nat_present(&self) -> bool;
-    /// Captive portal on `ap`: devices not in the allowed set only reach DHCP, DNS and the portal
-    /// (their HTTP goes to `gateway:port`). Goes in our NAT table, so it disappears with it.
-    fn nft_install_portal(&self, ap: &str, gateway: &str, port: u16) -> Result<()>;
     /// `mac` must be normalized.
     fn nft_portal_allow(&self, mac: &str, allow: bool) -> Result<()>;
     /// MAC of a neighbour IP on `ap`, from the kernel's ARP table.

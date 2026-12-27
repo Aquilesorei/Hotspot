@@ -10,7 +10,7 @@ pub mod portal_store;
 mod runner;
 mod system;
 
-pub use network_backend::NetworkBackend;
+pub use network_backend::{NetworkBackend, NftRules, PortalRules};
 pub use error::{HotspotError, Result};
 pub use constants::{CONTROL_SOCKET, RUNTIME_DIR, SERVICE_GROUP};
 pub use hotspot::Hotspot;

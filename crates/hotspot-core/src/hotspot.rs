@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::network_backend::NetworkBackend;
+use crate::network_backend::{NetworkBackend, NftRules, PortalRules};
 use crate::constants::{
     bin, AP_ENABLED, AP_IFACE as AP, AP_STA_CONNECTED, AP_STA_DISCONNECTED, AP_STA_PSK_MISMATCH, DHCPACK,
     DNSMASQ_LEASES, DNSMASQ_STARTUP, DOCKER_USER, FIREWALLD_ZONE as ZONE, GUEST_MINUTES, HOSTAPD_CONF, HOSTAPD_CTRL, SPEED_LIMIT_MBPS,
@@ -110,6 +110,8 @@ pub struct Hotspot<B: NetworkBackend> {
     reported_clients: Vec<Client>,
     reported_usage: (Instant, HashMap<String, (u64, u64)>),
     portal: Option<PortalRuntime>,
+    /// An nft command failed: the table no longer matches our state, the next tick rebuilds it.
+    rules_stale: bool,
     /// Where portal coupons and sessions are kept (root-owned).
     portal_dir: PathBuf,
     restarts: Vec<Instant>,
@@ -143,6 +145,7 @@ impl<B: NetworkBackend> Hotspot<B> {
             reported_clients: Vec::new(),
             reported_usage: (Instant::now(), HashMap::new()),
             portal: None,
+            rules_stale: false,
             portal_dir: portal_store::default_dir(),
             restarts: Vec::new(),
             uplink_misses: 0,
@@ -237,6 +240,11 @@ impl<B: NetworkBackend> Hotspot<B> {
             warn(self.backend.block_client(&self.ctrl_dir(), AP, &b.mac, true));
         }
 
+        // before the address and the zone: clients never see the network without its filters
+        self.st().created.nft_table = true;
+        self.save()?;
+        self.install_rules()?;
+
         self.st().created.addr = true;
         self.backend.add_addr(AP, &p.gateway_cidr())?;
         self.save()?;
@@ -248,10 +256,6 @@ impl<B: NetworkBackend> Hotspot<B> {
             self.backend.firewalld_add_iface(ZONE, AP)?;
         }
 
-        self.st().created.nft_table = true;
-        self.save()?;
-        self.backend.nft_install_nat(&iface)?;
-        self.reapply_cuts()?;
         if p.kind == ProfileKind::Portal {
             self.start_portal(p)?;
         }
@@ -363,14 +367,23 @@ impl<B: NetworkBackend> Hotspot<B> {
         Ok(())
     }
 
-    /// The nft sets live in our table: recreating it (start, reconcile) empties them.
-    fn reapply_cuts(&self) -> Result<()> {
-        if self.cut_all {
-            self.backend.nft_cut_iface(AP, true)?;
+    fn install_rules(&mut self) -> Result<()> {
+        let profile = self.profile.as_ref().expect("profile is known before any rule");
+        let portal = (profile.kind == ProfileKind::Portal).then(|| match &self.portal {
+            Some(rt) => PortalRules {
+                allowed: rt.store.allowed_macs(portal_store::now()).into_iter().collect(),
+                server: Some(SocketAddr::from((profile.gateway(), rt.port))),
+            },
+            None => PortalRules { allowed: Vec::new(), server: None },
+        });
+        let allowed = portal.as_ref().map(|p| p.allowed.iter().cloned().collect()).unwrap_or_default();
+        let uplink = self.st().uplink_iface.clone();
+        let rules = NftRules { uplink, cut_all: self.cut_all, cut_macs: self.cut_macs.iter().cloned().collect(), portal };
+        self.backend.nft_install(&rules)?;
+        if let Some(rt) = self.portal.as_mut() {
+            rt.allowed = allowed;
         }
-        for mac in &self.cut_macs {
-            self.backend.nft_cut_mac(mac, true)?;
-        }
+        self.rules_stale = false;
         Ok(())
     }
 
@@ -462,7 +475,6 @@ impl<B: NetworkBackend> Hotspot<B> {
         let page = PageInfo { ssid: p.ssid.clone(), country_code: settings.country_code };
         let server = self.backend.serve_portal(SocketAddr::from((gateway, PORTAL_PORT)), page, tx)?;
         let port = server.as_ref().map_or(PORTAL_PORT, PortalServer::port);
-        self.backend.nft_install_portal(AP, &gateway.to_string(), port)?;
         self.portal = Some(PortalRuntime {
             profile: p.name.clone(),
             path,
@@ -476,30 +488,28 @@ impl<B: NetworkBackend> Hotspot<B> {
             carry: Duration::ZERO,
             last_save: Instant::now(),
         });
-        self.sync_portal()
+        self.install_rules()
     }
 
     /// Makes the nft allowed set match the sessions that still have time.
     fn sync_portal(&mut self) -> Result<()> {
         let Some(rt) = self.portal.as_mut() else { return Ok(()) };
         let wanted = rt.store.allowed_macs(portal_store::now());
-        for mac in wanted.difference(&rt.allowed) {
-            self.backend.nft_portal_allow(mac, true)?;
+        let changed: Vec<String> = wanted.symmetric_difference(&rt.allowed).cloned().collect();
+        let mut result = Ok(());
+        // one failure must not hold back the others, or an expired coupon stays online
+        for mac in changed {
+            let allow = wanted.contains(&mac);
+            match self.backend.nft_portal_allow(&mac, allow) {
+                Ok(()) if allow => drop(rt.allowed.insert(mac)),
+                Ok(()) => drop(rt.allowed.remove(&mac)),
+                Err(e) => {
+                    self.rules_stale = true;
+                    result = Err(e);
+                }
+            }
         }
-        for mac in rt.allowed.difference(&wanted) {
-            self.backend.nft_portal_allow(mac, false)?;
-        }
-        rt.allowed = wanted;
-        Ok(())
-    }
-
-    /// After our nft table was recreated: the portal rules and allowed set went with it.
-    fn reinstall_portal(&mut self) -> Result<()> {
-        let Some(rt) = self.portal.as_mut() else { return Ok(()) };
-        rt.allowed.clear();
-        let gateway = self.profile.as_ref().map(HotspotProfile::gateway).expect("profile is known while running");
-        self.backend.nft_install_portal(AP, &gateway.to_string(), rt.port)?;
-        self.sync_portal()
+        result
     }
 
     /// Answers the forms submitted since the last call.
@@ -772,20 +782,15 @@ impl<B: NetworkBackend> Hotspot<B> {
                 warn(b.firewalld_add_iface(zone, AP));
             }
         }
-        let nat_gone = st.created.nft_table && !b.nft_nat_present();
-        if nat_gone {
-            eprintln!("warning: nft table {NAT_TABLE} is gone, reinstalling");
-            warn(b.nft_install_nat(&st.uplink_iface));
-        }
         if docker_present(b) && !docker_installed(b, AP, &st.uplink_iface).unwrap_or(true) {
             eprintln!("warning: {DOCKER_USER} rules are missing, reinstalling");
             st.created.docker_rules = true;
             warn(docker_install(b, AP, &st.uplink_iface));
             self.forwarding = Forwarding::Ok;
         }
-        if nat_gone {
-            warn(self.reapply_cuts());
-            warn(self.reinstall_portal());
+        if self.rules_stale || !self.backend.nft_nat_present() {
+            eprintln!("warning: nft table {NAT_TABLE} is gone or incomplete, reinstalling");
+            warn(self.install_rules());
         }
         match self.backend.nft_usage() {
             Ok(usage) => {
@@ -1133,7 +1138,7 @@ mod tests {
     struct Mock {
         calls: RefCell<Vec<String>>,
         w: RefCell<World>,
-        fail: Option<&'static str>,
+        fail: Cell<Option<&'static str>>,
         freq: Cell<u32>, // 0 = uplink not connected
         iw_fails: Cell<bool>,
         ip_forward: Cell<bool>, // not in World: it outlives the hotspot
@@ -1144,14 +1149,14 @@ mod tests {
 
     impl Mock {
         fn new() -> Self {
-            Self { calls: RefCell::default(), w: RefCell::default(), fail: None, freq: Cell::new(2427), iw_fails: Cell::new(false), ip_forward: Cell::new(false), docker: Some(true), blocked: true, running: false }
+            Self { calls: RefCell::default(), w: RefCell::default(), fail: Cell::new(None), freq: Cell::new(2427), iw_fails: Cell::new(false), ip_forward: Cell::new(false), docker: Some(true), blocked: true, running: false }
         }
         fn failing(step: &'static str) -> Self {
-            Self { fail: Some(step), ..Self::new() }
+            Self { fail: Cell::new(Some(step)), ..Self::new() }
         }
         fn hit(&self, name: &str) -> Result<()> {
             self.calls.borrow_mut().push(name.into());
-            if self.fail == Some(name) {
+            if self.fail.get() == Some(name) {
                 return Err(HotspotError::command(name, "injected"));
             }
             Ok(())
@@ -1236,12 +1241,12 @@ mod tests {
         fn firewalld_zone_of(&self, _: &str) -> Option<String> {
             self.w.borrow().fw.then(|| "trusted".into())
         }
-        fn nft_install_nat(&self, _: &str) -> Result<()> {
-            self.hit("nft_install_nat")?;
+        fn nft_install(&self, rules: &NftRules) -> Result<()> {
+            self.hit("nft_install")?;
             let mut w = self.w.borrow_mut();
-            (w.nft, w.cut_all, w.portal) = (true, false, false);
-            w.cut_macs.clear();
-            w.portal_allowed.clear();
+            (w.nft, w.cut_all, w.cut_macs) = (true, rules.cut_all, rules.cut_macs.clone());
+            w.portal = rules.portal.as_ref().is_some_and(|p| p.server.is_some());
+            w.portal_allowed = rules.portal.as_ref().map(|p| p.allowed.clone()).unwrap_or_default();
             Ok(())
         }
         fn nft_remove_nat(&self) -> Result<()> {
@@ -1269,13 +1274,11 @@ mod tests {
         fn nft_nat_present(&self) -> bool {
             self.w.borrow().nft
         }
-        fn nft_install_portal(&self, _: &str, _: &str, _: u16) -> Result<()> {
-            self.hit("nft_install_portal")?;
-            self.w.borrow_mut().portal = true;
-            Ok(())
-        }
         fn nft_portal_allow(&self, mac: &str, allow: bool) -> Result<()> {
             let allowed = &mut self.w.borrow_mut().portal_allowed;
+            if !allow && !allowed.iter().any(|m| m == mac) {
+                return Err(HotspotError::firewall("nft", "No such file or directory")); // like the real one
+            }
             allowed.retain(|m| m != mac);
             if allow {
                 allowed.push(mac.into());
@@ -1309,7 +1312,7 @@ mod tests {
             Ok(match args[0] {
                 "-S" => chain,
                 "-C" => w.rules.contains(&rule),
-                "-I" if self.fail == Some("iptables -I") => false,
+                "-I" if self.fail.get() == Some("iptables -I") => false,
                 "-I" => {
                     w.rules.push(rule);
                     true
@@ -1323,7 +1326,7 @@ mod tests {
         }
         fn spawn_hostapd(&self, _: &Path) -> Result<Child> {
             self.hit("spawn_hostapd")?;
-            if self.fail == Some("hostapd dies") {
+            if self.fail.get() == Some("hostapd dies") {
                 return Mock::sh("echo 'nl80211: Beacon set failed: -2'; exit 1");
             }
             Mock::sh("echo 'ap0: AP-ENABLED'; echo 'ap0: AP-STA-CONNECTED 00:00:5e:00:53:02'; exec sleep 30")
@@ -1339,7 +1342,7 @@ mod tests {
         }
         fn spawn_dnsmasq(&self, _: &DnsmasqArgs) -> Result<Child> {
             self.hit("spawn_dnsmasq")?;
-            if self.fail == Some("dnsmasq dies") {
+            if self.fail.get() == Some("dnsmasq dies") {
                 return Mock::sh("echo 'dnsmasq: failed to create listening socket' >&2; exit 2");
             }
             Mock::sh("exec sleep 30")
@@ -1379,10 +1382,10 @@ mod tests {
         "create_ap_iface",
         "link_up",
         "spawn_hostapd",
+        "nft_install",
         "add_addr",
         "enable_ip_forward",
         "firewalld_add_iface",
-        "nft_install_nat",
         "iptables -S",
         "iptables -C",
         "iptables -I",
@@ -1427,7 +1430,7 @@ mod tests {
             "add_addr",
             "enable_ip_forward",
             "firewalld_add_iface",
-            "nft_install_nat",
+            "nft_install",
             "iptables -I",
             "spawn_dnsmasq",
             "dnsmasq dies",
@@ -1862,6 +1865,36 @@ mod tests {
         let list = Command::Portal { profile: "cafe".into(), action: PortalAction::List };
         let Some(Event::PortalData { sessions, .. }) = h.handle(list).unwrap() else { panic!() };
         assert_eq!(sessions[0].phone.as_deref(), Some("+919876543210"));
+        fs::remove_dir_all(&h.portal_dir).unwrap();
+    }
+
+    #[test]
+    fn expired_devices_go_offline_even_if_nft_fails_for_another() {
+        let mut h = hotspot(Mock::new());
+        h.portal_dir = h.runtime_dir.with_extension("portal");
+        let profile = HotspotProfile::new_portal("cafe", "Cafe WiFi");
+        let create = PortalAction::CreateCoupons { count: 1, duration_min: 60, time_mode: TimeMode::Real, max_devices: 3 };
+        let Some(Event::PortalData { coupons, .. }) = h.handle(Command::Portal { profile: "cafe".into(), action: create }).unwrap() else {
+            panic!()
+        };
+        h.start(&profile).unwrap();
+        for mac in ["aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02", "aa:bb:cc:dd:ee:03"] {
+            h.portal_sign_in(mac, "192.168.12.50", &sign_in(&coupons[0].code), &mut vec![]).unwrap();
+        }
+
+        h.backend().w.borrow_mut().portal_allowed.retain(|m| m != "aa:bb:cc:dd:ee:02");
+        h.portal.as_mut().unwrap().store.coupons[0].revoked = true;
+        assert!(h.sync_portal().is_err());
+        assert!(h.backend().w.borrow().portal_allowed.is_empty());
+
+        // the next tick rebuilds the table, and tries again if that fails too
+        h.backend().fail.set(Some("nft_install"));
+        h.tick().unwrap();
+        assert!(h.rules_stale);
+        h.backend().fail.set(None);
+        h.tick().unwrap();
+        assert!(!h.rules_stale && h.portal.as_ref().unwrap().allowed.is_empty());
+        h.stop().unwrap();
         fs::remove_dir_all(&h.portal_dir).unwrap();
     }
 

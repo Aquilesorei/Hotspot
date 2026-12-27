@@ -1,4 +1,5 @@
-use std::process::{Command, Output};
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
 
 use crate::error::{HotspotError, Result};
 
@@ -50,6 +51,25 @@ pub fn run_ok(program: &str, args: &[&str]) -> Result<CmdOutput> {
     ))
 }
 
+/// Runs `program` with `input` on stdin.
+pub fn run_with_input(program: &str, args: &[&str], input: &str) -> Result<()> {
+    let fail = |e: std::io::Error| HotspotError::command(format!("{program} {}", args.join(" ")), e);
+    let mut child = command(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(fail)?;
+    // a program that gives up early closes its stdin: its error message says more than ours
+    let _ = child.stdin.take().expect("piped stdin").write_all(input.as_bytes());
+    let out = CmdOutput::from(child.wait_with_output().map_err(fail)?);
+    if out.success() {
+        return Ok(());
+    }
+    Err(HotspotError::command(format!("{program} {}", args.join(" ")), out.stderr.trim()))
+}
+
 pub fn run_unit(program: &str, args: &[&str]) -> Result<()> {
     run_ok(program, args).map(drop)
 }
@@ -72,6 +92,12 @@ mod tests {
     #[test]
     fn nonzero_exit_is_not_an_error() {
         assert_eq!(run("false", &[]).unwrap().code, Some(1));
+    }
+
+    #[test]
+    fn input_goes_to_stdin() {
+        assert!(run_with_input("grep", &["-q", "bonjour"], "bonjour\n").is_ok());
+        assert!(run_with_input("sh", &["-c", "cat >/dev/null; echo bad >&2; exit 1"], "x").unwrap_err().to_string().contains("bad"));
     }
 
     #[test]
