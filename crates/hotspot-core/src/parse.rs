@@ -5,6 +5,19 @@ use ipnet::Ipv4Net;
 use crate::models::{ChannelInfo, WifiAdapter};
 
 
+/// The group named like the user, else the user's primary group: Debian's dnsmasq package creates
+/// no `dnsmasq` group. `passwd` and `groups` are in the format of `getent`.
+pub fn group_for_user(user: &str, passwd: &str, groups: &str) -> Option<String> {
+    let fields = |l: &str| l.split(':').map(String::from).collect::<Vec<_>>();
+    let groups: Vec<_> = groups.lines().map(fields).collect();
+    if groups.iter().any(|g| g[0] == user) {
+        return Some(user.into());
+    }
+    let account = passwd.lines().map(fields).find(|u| u[0] == user)?;
+    let gid = account.get(3)?;
+    groups.into_iter().find(|g| g.get(2) == Some(gid)).map(|g| g[0].clone())
+}
+
 pub fn wifi_ifaces(nmcli_output: &str) -> Vec<String> {
     nmcli_output
         .lines()
@@ -186,6 +199,18 @@ Wiphy phy0
 \tHT Capability overrides:
 \t\t * MCS: ff ff ff ff ff ff ff ff ff ff
 ";
+
+    #[test]
+    fn dnsmasq_group_per_distribution() {
+        let group = |passwd, groups| group_for_user("dnsmasq", passwd, groups);
+        let fedora = "dnsmasq:x:978:978:Dnsmasq DHCP and DNS server:/var/lib/dnsmasq:/usr/sbin/nologin\n";
+        assert_eq!(group(fedora, "root:x:0:\ndnsmasq:x:978:\n").as_deref(), Some("dnsmasq"));
+        let debian = "dnsmasq:x:999:65534:dnsmasq,,,:/var/lib/misc:/usr/sbin/nologin\n";
+        assert_eq!(group(debian, "root:x:0:\nnogroup:x:65534:\n").as_deref(), Some("nogroup"));
+        // the user exists in no group we can name, or doesn't exist
+        assert_eq!(group(debian, "root:x:0:\n"), None);
+        assert_eq!(group("", "root:x:0:\nnogroup:x:65534:\n"), None);
+    }
 
     #[test]
     fn nmcli_keeps_only_wifi() {

@@ -15,6 +15,7 @@ pub(crate) mod bin {
     pub const KILL: &str = "kill";
     pub const PGREP: &str = "pgrep";
     pub const TC: &str = "tc";
+    pub const GETENT: &str = "getent";
 }
 
 // System

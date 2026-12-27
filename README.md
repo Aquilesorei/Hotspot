@@ -11,11 +11,30 @@ Uses hostapd, dnsmasq, nftables and firewalld.
 
 - A Wi-Fi card that supports AP and client mode at the same time. Once installed, check with `hotspot-cli probe`.
 - A Rust toolchain, to build.
-- System packages:
+- System packages, on Fedora:
 
 ```bash
 sudo dnf install hostapd dnsmasq iw iproute iproute-tc nftables iptables-nft firewalld \
   NetworkManager procps-ng polkit libnotify wl-clipboard
+```
+
+On Debian, Ubuntu and Pop!_OS:
+
+```bash
+sudo apt install hostapd dnsmasq-base iw iproute2 nftables iptables \
+  network-manager procps pkexec libnotify-bin wl-clipboard \
+  build-essential pkg-config libfontconfig-dev
+```
+
+Take `dnsmasq-base` rather than `dnsmasq`, which also starts a system DNS server on port 53. firewalld is optional: the
+hotspot only uses it when it is running.
+
+If `ufw` is active, it blocks DHCP, DNS and internet access for the devices. Let `ap0` through; the hotspot's own rules
+still limit [what devices can reach](#what-devices-can-reach):
+
+```bash
+sudo ufw allow in on ap0
+sudo ufw route allow in on ap0
 ```
 
 dnsmasq runs as the `dnsmasq` user created by its package, and ignores `/etc/dnsmasq.conf`.

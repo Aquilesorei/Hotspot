@@ -147,7 +147,14 @@ fn tc_steps(ap: &str, limits: &[(String, u32)]) -> Result<Vec<String>> {
     Ok(steps)
 }
 
-fn dnsmasq_args(a: &DnsmasqArgs) -> Vec<String> {
+fn dnsmasq_group() -> Result<String> {
+    let passwd = run(bin::GETENT, &["passwd", DNSMASQ_USER])?.stdout;
+    let groups = run_ok(bin::GETENT, &["group"])?.stdout;
+    parse::group_for_user(DNSMASQ_USER, &passwd, &groups)
+        .ok_or_else(|| HotspotError::command("dnsmasq", format!("the `{DNSMASQ_USER}` user is missing: is the package installed?")))
+}
+
+fn dnsmasq_args(a: &DnsmasqArgs, group: &str) -> Vec<String> {
     let mut args = vec![
         // not --no-daemon: that debug mode never leaves root
         "--keep-in-foreground".to_string(),
@@ -157,7 +164,7 @@ fn dnsmasq_args(a: &DnsmasqArgs) -> Vec<String> {
         // dnsmasq opens the lease file, then switches user and keeps it open: it never needs
         // access to our root-only directory
         format!("--user={DNSMASQ_USER}"),
-        format!("--group={DNSMASQ_USER}"),
+        format!("--group={group}"),
         "--pid-file".into(), // no pid file
         format!("--interface={}", a.iface),
         "--bind-interfaces".into(),
@@ -372,7 +379,7 @@ impl NetworkBackend for SystemBackend {
     }
 
     fn spawn_dnsmasq(&self, a: &DnsmasqArgs) -> Result<Child> {
-        spawn(bin::DNSMASQ, &dnsmasq_args(a))
+        spawn(bin::DNSMASQ, &dnsmasq_args(a, &dnsmasq_group()?))
     }
 
     fn is_running(&self, pid: u32, name: &str) -> bool {
@@ -485,8 +492,8 @@ mod tests {
     #[test]
     fn dnsmasq_never_stays_root() {
         let profile = HotspotProfile::new_portal("cafe", "Cafe");
-        let args = dnsmasq_args(&DnsmasqArgs::new(&profile, "ap0", Path::new("/run/x")));
-        for wanted in ["--keep-in-foreground", "--user=dnsmasq", "--conf-file=/dev/null", "--dhcp-leasefile=/run/x/dnsmasq.leases"] {
+        let args = dnsmasq_args(&DnsmasqArgs::new(&profile, "ap0", Path::new("/run/x")), "nogroup");
+        for wanted in ["--keep-in-foreground", "--user=dnsmasq", "--group=nogroup", "--conf-file=/dev/null", "--dhcp-leasefile=/run/x/dnsmasq.leases"] {
             assert!(args.iter().any(|a| a == wanted), "{wanted}");
         }
         assert!(!args.iter().any(|a| a == "--no-daemon"));
