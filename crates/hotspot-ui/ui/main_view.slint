@@ -263,7 +263,9 @@ export component MainView inherits VerticalLayout {
                 subtitle: AppState.unsupported == Unsupported.no-ap-sta && AppState.idle ? "Your Wi-Fi card doesn't support this."
                     : AppState.phase == Phase.authorizing ? "Approve the system prompt to continue."
                     : AppState.phase == Phase.starting ? "This can take up to 10 seconds."
-                    : AppState.phase == Phase.waiting ? "The hotspot turns back on when the connection is back."
+                    : AppState.phase == Phase.waiting ? (AppState.upstream.connected
+                        ? "The hotspot turns back on when \{AppState.upstream.ssid} uses another channel."
+                        : "The hotspot turns back on when the connection is back.")
                     : AppState.phase == Phase.running && AppState.internet-cut-all
                         ? (AppState.clients.length == 1 ? "Hotspot is on · 1 device stays connected" : "Hotspot is on · \{AppState.clients.length} devices stay connected")
                     : AppState.phase == Phase.running

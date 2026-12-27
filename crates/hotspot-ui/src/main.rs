@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use hotspot_core::{
     generate_passphrase, validate_country_code, BlockedDevice as Blocked, HotspotError, HotspotProfile, PortalSettings,
-    Probe, ProfileKind, ProfileStore, TimeMode, CONTROL_SOCKET, COUNTRY_CODES,
+    Probe, ProfileKind, ProfileStore, TimeMode, UplinkInfo, CONTROL_SOCKET, COUNTRY_CODES,
 };
 use serde_json::{json, Value};
 use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
@@ -396,6 +396,24 @@ fn spawn_probe(weak: Weak<MainWindow>) {
     });
 }
 
+fn connected_upstream(up: &UplinkInfo) -> Upstream {
+    Upstream {
+        connected: true,
+        ssid: up.ssid.clone().unwrap_or_default().into(),
+        iface: up.iface.as_str().into(),
+        channel: up.channel as i32,
+        freq_mhz: up.freq_mhz as i32,
+        band: band(up.freq_mhz).into(),
+    }
+}
+
+/// The channel may have changed since our last probe.
+fn show_running_upstream(app: &MainWindow, status: &Value) {
+    if let Ok(up) = serde_json::from_value::<UplinkInfo>(status["uplink"].clone()) {
+        app.global::<AppState>().set_upstream(connected_upstream(&up));
+    }
+}
+
 fn apply_probe(app: &MainWindow, probe: Option<Probe>) {
     let state = app.global::<AppState>();
     let Some(probe) = probe else {
@@ -405,14 +423,7 @@ fn apply_probe(app: &MainWindow, probe: Option<Probe>) {
         return;
     };
     let up = probe.uplink;
-    state.set_upstream(Upstream {
-        connected: true,
-        ssid: up.ssid.clone().unwrap_or_default().into(),
-        iface: up.iface.as_str().into(),
-        channel: up.channel as i32,
-        freq_mhz: up.freq_mhz as i32,
-        band: band(up.freq_mhz).into(),
-    });
+    state.set_upstream(connected_upstream(&up));
     if probe.ap_sta {
         state.set_unsupported(Unsupported::None);
         remove_notice(app, "unsupported");
@@ -553,6 +564,9 @@ fn on_event(app: &MainWindow, event: Value) {
             state.set_running_profile(event["profile"].as_str().unwrap_or_default().into());
             let waiting = event["status"]["state"] == "waiting_uplink";
             set_phase(app, if waiting { Phase::Waiting } else { Phase::Running });
+            if !waiting {
+                show_running_upstream(app, &event["status"]);
+            }
             refresh_portal(app);
             // blocks made while no window was open (e.g. a guest whose time ran out) get saved now
             let blocked: Vec<Blocked> = serde_json::from_value(event["status"]["blocked"].clone()).unwrap_or_default();
@@ -572,6 +586,8 @@ fn on_event(app: &MainWindow, event: Value) {
         "portal_session_ended" => refresh_portal(app),
         "started" => {
             set_phase(app, Phase::Running);
+            remove_notice(app, "command");
+            show_running_upstream(app, &event["status"]);
             set_clients(app, &event["status"]["clients"], true);
             refresh_portal(app);
             state.set_internet_cut_all(event["status"]["internet_cut_all"].as_bool().unwrap_or(false));
@@ -630,16 +646,22 @@ fn on_event(app: &MainWindow, event: Value) {
             state.set_upstream(up);
             push_notice(app, "upstream-lost", NoticeKind::Warn, "Hotspot paused", &body, true);
         }
+        "uplink_channel_refused" => {
+            set_phase(app, Phase::Waiting);
+            let up = upstream_back(&state, &event);
+            let body = format!(
+                "{} is on channel {} ({} MHz), where this Wi-Fi card is not allowed to run a hotspot. The hotspot turns \
+                 back on when {} uses another channel.",
+                up.ssid, up.channel, up.freq_mhz, up.ssid
+            );
+            push_notice(app, "upstream-lost", NoticeKind::Warn, "Hotspot paused", &body, true);
+            notify("Hotspot paused", &body);
+        }
         "uplink_restored" => {
             set_phase(app, Phase::Running);
             remove_notice(app, "upstream-lost");
-            let freq = event["freq_mhz"].as_u64().unwrap_or_default() as u32;
-            let mut up = state.get_upstream();
-            up.connected = true;
-            up.ssid = event["ssid"].as_str().unwrap_or_default().into();
-            up.channel = event["channel"].as_i64().unwrap_or_default() as i32;
-            (up.freq_mhz, up.band) = (freq as i32, band(freq).into());
-            state.set_upstream(up);
+            remove_notice(app, "command");
+            upstream_back(&state, &event);
             refresh_portal(app);
         }
         "error" => {
@@ -653,6 +675,17 @@ fn on_event(app: &MainWindow, event: Value) {
         }
         _ => {}
     }
+}
+
+fn upstream_back(state: &AppState, event: &Value) -> Upstream {
+    let freq = event["freq_mhz"].as_u64().unwrap_or_default() as u32;
+    let mut up = state.get_upstream();
+    up.connected = true;
+    up.ssid = event["ssid"].as_str().unwrap_or_default().into();
+    up.channel = event["channel"].as_i64().unwrap_or_default() as i32;
+    (up.freq_mhz, up.band) = (freq as i32, band(freq).into());
+    state.set_upstream(up.clone());
+    up
 }
 
 /// pkexec'd hotspot-cli exited. Usually a "stopped" event came first and there is nothing left to do.
@@ -1624,6 +1657,17 @@ mod tests {
         assert!(super::exit_error(Phase::Running, Some(1), true).is_some());
         assert!(super::exit_error(Phase::Waiting, None, false).is_some());
         assert_eq!(super::exit_error(Phase::Stopping, Some(0), false), None);
+    }
+
+    #[test]
+    fn upstream_shown_comes_from_the_service_status() {
+        let up = serde_json::from_value(serde_json::json!({
+            "iface": "wlo1", "wifi_adapter": "phy0", "channel": 6, "freq_mhz": 2437,
+            "width_mhz": 20, "ssid": "HomeWiFi", "bssid": "00:00:5e:00:53:05"
+        }));
+        let up = super::connected_upstream(&up.unwrap());
+        assert_eq!((up.connected, up.ssid.as_str(), up.channel, up.freq_mhz), (true, "HomeWiFi", 6, 2437));
+        assert_eq!(up.band, super::band(2437));
     }
 
     #[test]
