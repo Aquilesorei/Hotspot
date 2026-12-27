@@ -2,7 +2,7 @@
 //! and `teardown` undoes whatever is recorded.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::network_backend::{NetworkBackend, NftRules, PortalRules};
 use crate::constants::{
-    bin, AP_ENABLED, AP_IFACE as AP, AP_STA_CONNECTED, AP_STA_DISCONNECTED, AP_STA_PSK_MISMATCH, DHCPACK,
+    bin, AP_ENABLED, AP_IFACE as AP, AP_STA_CONNECTED, AP_STA_DISCONNECTED, AP_STA_PSK_MISMATCH, DNSMASQ_DHCP_TAG,
     DNSMASQ_LEASES, DNSMASQ_STARTUP, DOCKER_USER, FIREWALLD_ZONE as ZONE, GUEST_MINUTES, HOSTAPD_CONF, HOSTAPD_CTRL, SPEED_LIMIT_MBPS,
     HOSTAPD_TIMEOUT, LOG_LINES, MAX_RESTARTS, PORTAL_LOCKOUT, PORTAL_MAX_FAILURES, PORTAL_PORT, PORTAL_SAVE_EVERY, USAGE_REPORT_EVERY, NAT_TABLE, RESTART_WINDOW, RUNTIME_DIR, STATE_FILE, TICK, UPLINK_LOSS_TICKS, FREQ_CHANGE_TICKS,
 };
@@ -101,7 +101,7 @@ pub struct Hotspot<B: NetworkBackend> {
     cut_macs: BTreeSet<String>,
     /// Temporary access deadlines by MAC; the device gets blocked when one passes.
     deadlines: HashMap<String, Instant>,
-    /// Speed limits by MAC, applied by IP once the device has a lease.
+    /// Speed limits by MAC.
     speed: BTreeMap<String, u32>,
     applied_speed: Vec<(String, u32)>,
     /// Bytes by client IP: (down, up).
@@ -450,15 +450,12 @@ impl<B: NetworkBackend> Hotspot<B> {
         self.apply_speed()
     }
 
-    /// Limits are set per IP, which a device only has once DHCP answered: re-run on every tick.
+    /// Run again on every tick: the limits go away with ap0 when the hotspot restarts.
     fn apply_speed(&mut self) -> Result<()> {
         if self.state != HotspotState::Running {
             return Ok(());
         }
-        let wanted: Vec<(String, u32)> = {
-            let live = self.live.lock().unwrap();
-            self.speed.iter().filter_map(|(mac, mbps)| live.leases.get(mac).map(|(ip, _)| (ip.clone(), *mbps))).collect()
-        };
+        let wanted: Vec<(String, u32)> = self.speed.iter().map(|(mac, mbps)| (mac.clone(), *mbps)).collect();
         if wanted != self.applied_speed {
             self.backend.tc_limits(AP, &wanted)?;
             self.applied_speed = wanted;
@@ -517,9 +514,10 @@ impl<B: NetworkBackend> Hotspot<B> {
         let Some(rt) = self.portal.as_ref() else { return };
         let requests: Vec<PortalRequest> = rt.requests.try_iter().collect();
         for req in requests {
+            // the kernel knows who answers at this address now; a lease may belong to another device
             let from_lease =
-                self.live.lock().unwrap().leases.iter().find(|(_, (ip, _))| *ip == req.ip).map(|(mac, _)| mac.clone());
-            let result = match from_lease.or_else(|| self.backend.mac_of(AP, &req.ip)) {
+                || self.live.lock().unwrap().leases.iter().find(|(_, (ip, _))| *ip == req.ip).map(|(mac, _)| mac.clone());
+            let result = match self.backend.mac_of(AP, &req.ip).or_else(from_lease) {
                 Some(mac) => {
                     let signed_in = match &req.form {
                         Some(form) => self.portal_sign_in(&mac, &req.ip, form, events).map(drop),
@@ -1101,14 +1099,28 @@ fn on_hostapd_line(live: &mut Live, line: &str) {
     }
 }
 
-/// `dnsmasq-dhcp: 292180383 DHCPACK(ap0) 192.168.12.100 00:00:5e:00:53:02 pop-os`
+/// `dnsmasq-dhcp[4243]: 292180383 DHCPACK(ap0) 192.168.12.100 00:00:5e:00:53:02 pop-os`
 fn on_dnsmasq_line(live: &mut Live, line: &str) {
-    let mut words = line.split_whitespace().skip_while(|w| !w.starts_with(DHCPACK)).skip(1);
-    if let (Some(ip), Some(mac)) = (words.next(), words.next()) {
+    if let Some((ip, mac, host)) = parse_dhcpack(line) {
         // an IP given to a new device no longer belongs to the one that had it
-        live.leases.retain(|other, (old_ip, _)| other == mac || old_ip != ip);
-        live.leases.insert(mac.into(), (ip.into(), words.next().map(String::from)));
+        live.leases.retain(|other, (old_ip, _)| *other == mac || *old_ip != ip);
+        live.leases.insert(mac, (ip, host));
     }
+}
+
+/// (ip, mac, hostname). Every word is checked where it must be: other lines quote text chosen by the
+/// client (`292180383 vendor class: DHCPACK(ap0) …`).
+fn parse_dhcpack(line: &str) -> Option<(String, String, Option<String>)> {
+    let (_, rest) = line.split_once(DNSMASQ_DHCP_TAG)?;
+    let (_pid, message) = rest.split_once(": ")?;
+    let mut words = message.split_whitespace();
+    words.next()?.parse::<u32>().ok()?; // transaction id
+    if words.next()? != format!("DHCPACK({AP})") {
+        return None;
+    }
+    let ip: Ipv4Addr = words.next()?.parse().ok()?;
+    let mac = normalize_mac(words.next()?).ok()?;
+    Some((ip.to_string(), mac, words.next().map(String::from)))
 }
 
 #[cfg(test)]
@@ -1141,6 +1153,7 @@ mod tests {
         fail: Cell<Option<&'static str>>,
         freq: Cell<u32>, // 0 = uplink not connected
         iw_fails: Cell<bool>,
+        arp: RefCell<HashMap<String, String>>,
         ip_forward: Cell<bool>, // not in World: it outlives the hotspot
         docker: Option<bool>, // None = no iptables; Some(false) = no DOCKER-USER chain
         blocked: bool,
@@ -1149,7 +1162,7 @@ mod tests {
 
     impl Mock {
         fn new() -> Self {
-            Self { calls: RefCell::default(), w: RefCell::default(), fail: Cell::new(None), freq: Cell::new(2427), iw_fails: Cell::new(false), ip_forward: Cell::new(false), docker: Some(true), blocked: true, running: false }
+            Self { calls: RefCell::default(), w: RefCell::default(), fail: Cell::new(None), freq: Cell::new(2427), iw_fails: Cell::new(false), arp: RefCell::default(), ip_forward: Cell::new(false), docker: Some(true), blocked: true, running: false }
         }
         fn failing(step: &'static str) -> Self {
             Self { fail: Cell::new(Some(step)), ..Self::new() }
@@ -1285,8 +1298,8 @@ mod tests {
             }
             Ok(())
         }
-        fn mac_of(&self, _: &str, _: &str) -> Option<String> {
-            None
+        fn mac_of(&self, _: &str, ip: &str) -> Option<String> {
+            self.arp.borrow().get(ip).cloned()
         }
         fn serve_portal(&self, _: SocketAddr, _: PageInfo, _: mpsc::Sender<PortalRequest>) -> Result<Option<PortalServer>> {
             Ok(None)
@@ -1578,7 +1591,7 @@ mod tests {
         h.tick().unwrap();
         let w = h.backend().w.borrow();
         assert!(w.cut_all && w.cut_macs == [mac] && w.denied == ["aa:bb:cc:dd:ee:ff"]);
-        assert_eq!(w.tc, [("192.168.12.100".to_string(), 5)]);
+        assert_eq!(w.tc, [(mac.to_string(), 5)]);
         assert!(h.deadlines.contains_key(mac));
     }
 
@@ -1699,6 +1712,41 @@ mod tests {
     }
 
     #[test]
+    fn clients_cannot_forge_a_lease() {
+        let mut live = Live::default();
+        for line in [
+            // the vendor class is whatever the client sends
+            "dnsmasq-dhcp: 292180383 vendor class: DHCPACK(ap0) x 00:00:5e:00:53:02",
+            "dnsmasq-dhcp: 292180383 vendor class: dnsmasq-dhcp: 1 DHCPACK(ap0) 192.168.12.50 00:00:5e:00:53:02",
+            "dnsmasq-dhcp: 292180383 client provides name: DHCPACK(ap0)",
+            "dnsmasq-dhcp: 292180383 DHCPACK(ap0) x 00:00:5e:00:53:02",
+            "dnsmasq-dhcp: 292180383 DHCPACK(ap0) 192.168.12.50 nope",
+            "dnsmasq-dhcp: 292180383 DHCPACK(virbr0) 192.168.12.50 00:00:5e:00:53:02",
+        ] {
+            on_dnsmasq_line(&mut live, line);
+            assert!(live.leases.is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn portal_trusts_the_arp_table_over_a_lease() {
+        let mut h = hotspot(Mock::new());
+        h.portal_dir = h.runtime_dir.with_extension("portal");
+        h.start(&HotspotProfile::new_portal("cafe", "Cafe WiFi")).unwrap();
+        let (owner, squatter, ip) = ("aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02", "192.168.12.50");
+        h.live.lock().unwrap().leases.insert(owner.into(), (ip.into(), None));
+        h.backend().arp.borrow_mut().insert(ip.into(), squatter.into());
+
+        let (requests, rx) = mpsc::channel();
+        h.portal.as_mut().unwrap().requests = rx;
+        let (reply, _answer) = tokio::sync::oneshot::channel();
+        requests.send(PortalRequest { ip: ip.into(), form: Some(sign_in("WRONG-CODE")), reply }).unwrap();
+        h.serve_portal(&mut vec![]);
+        let failures = &h.portal.as_ref().unwrap().failures;
+        assert!(failures.contains_key(squatter) && !failures.contains_key(owner));
+    }
+
+    #[test]
     fn internet_cut() {
         let mut h = hotspot(Mock::new());
         assert!(matches!(h.set_internet_cut(None, true), Err(HotspotError::NotRunning)));
@@ -1756,7 +1804,7 @@ mod tests {
         h.backend().w.borrow_mut().usage.insert("192.168.12.100".into(), (3400, 60));
 
         h.set_speed_limit(mac, Some(5)).unwrap();
-        assert_eq!(h.backend().w.borrow().tc, [("192.168.12.100".to_string(), 5)]);
+        assert_eq!(h.backend().w.borrow().tc, [(mac.to_string(), 5)]);
         assert!(h.set_speed_limit(mac, Some(0)).is_err());
         h.set_time_limit(mac, Some(30)).unwrap();
         assert!(h.set_time_limit(mac, Some(0)).is_err());
@@ -1785,7 +1833,6 @@ mod tests {
         let mut h = hotspot(Mock::new());
         h.start(&profile()).unwrap();
         let mac = "00:00:5e:00:53:02";
-        h.live.lock().unwrap().leases.insert(mac.into(), ("192.168.12.100".into(), None));
         h.set_speed_limit(mac, Some(5)).unwrap();
 
         h.backend().freq.set(5180); // upstream changes channel: ap0 and its qdiscs are recreated
@@ -1797,10 +1844,9 @@ mod tests {
         // The FREQ_CHANGE_TICKS-th tick fires the restart; qdiscs are cleared.
         h.tick().unwrap();
         assert!(h.backend().w.borrow().tc.is_empty());
-        // After the lease re-appears the speed limit is reinstalled.
-        h.live.lock().unwrap().leases.insert(mac.into(), ("192.168.12.100".into(), None));
+        // The next tick reinstalls it, whatever the device's address.
         h.tick().unwrap();
-        assert_eq!(h.backend().w.borrow().tc, [("192.168.12.100".to_string(), 5)]);
+        assert_eq!(h.backend().w.borrow().tc, [(mac.to_string(), 5)]);
     }
 
     fn sign_in(code: &str) -> RegistrationInfo {

@@ -63,7 +63,7 @@ pub trait NetworkBackend {
     fn serve_portal(&self, addr: SocketAddr, page: PageInfo, requests: Sender<PortalRequest>) -> Result<Option<PortalServer>>;
     /// Bytes forwarded to and from each client IP since the table was created: ip -> (down, up).
     fn nft_usage(&self) -> Result<HashMap<String, (u64, u64)>>;
-    /// Replaces every speed limit on `ap` with `limits` (client IP, Mbit/s), down and up.
+    /// Replaces every speed limit on `ap` with `limits` (client MAC, Mbit/s), down and up.
     fn tc_limits(&self, ap: &str, limits: &[(String, u32)]) -> Result<()>;
     fn forward_blocked(&self) -> bool;
 

@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use crate::network_backend::{NetworkBackend, NftRules};
 use crate::error::{HotspotError, Result};
-use crate::models::{DnsmasqArgs, PhyCaps, UplinkInfo, WifiAdapter};
+use crate::models::{normalize_mac, DnsmasqArgs, PhyCaps, UplinkInfo, WifiAdapter};
 use crate::parse;
 use crate::portal_http::{PageInfo, PortalRequest, PortalServer};
 use crate::constants::{PORTAL_HOSTNAME, 
@@ -111,6 +111,30 @@ fn nft_script(rules: &NftRules) -> String {
     }
     add(format!("add rule ip {NAT_TABLE} {INPUT_CHAIN} iifname {AP_IFACE} drop"));
     script
+}
+
+/// Matches on the MAC: a limit set on the IP would end as soon as the device picks another one.
+fn tc_steps(ap: &str, limits: &[(String, u32)]) -> Result<Vec<String>> {
+    if limits.is_empty() {
+        return Ok(Vec::new());
+    }
+    // down: htb classes on ap0's egress; up: policing on its ingress (no ifb needed)
+    let mut steps = vec![
+        format!("qdisc add dev {ap} root handle 1: htb default 1"),
+        format!("class add dev {ap} parent 1: classid 1:1 htb rate 10gbit"),
+        format!("qdisc add dev {ap} handle ffff: ingress"),
+    ];
+    for (i, (mac, mbps)) in limits.iter().enumerate() {
+        let mac = normalize_mac(mac)?;
+        let class = format!("1:{:x}", i + 16);
+        steps.push(format!("class add dev {ap} parent 1: classid {class} htb rate {mbps}mbit ceil {mbps}mbit"));
+        steps.push(format!("filter add dev {ap} parent 1: protocol ip prio 1 flower dst_mac {mac} classid {class}"));
+        steps.push(format!(
+            "filter add dev {ap} parent ffff: protocol ip prio 1 flower src_mac {mac} \
+             action police rate {mbps}mbit burst 64k conform-exceed drop/ok"
+        ));
+    }
+    Ok(steps)
 }
 
 fn dnsmasq_args(a: &DnsmasqArgs) -> Vec<String> {
@@ -288,27 +312,10 @@ impl NetworkBackend for SystemBackend {
     }
 
     fn tc_limits(&self, ap: &str, limits: &[(String, u32)]) -> Result<()> {
+        let steps = tc_steps(ap, limits)?; // checked before removing the limits in place
         let _ = run(bin::TC, &["qdisc", "del", "dev", ap, "root"]);
         let _ = run(bin::TC, &["qdisc", "del", "dev", ap, "ingress"]);
-        if limits.is_empty() {
-            return Ok(());
-        }
-        let tc = |args: &[&str]| run_unit(bin::TC, args);
-        // down: htb classes on ap0's egress; up: policing on its ingress (no ifb needed)
-        tc(&["qdisc", "add", "dev", ap, "root", "handle", "1:", "htb", "default", "1"])?;
-        tc(&["class", "add", "dev", ap, "parent", "1:", "classid", "1:1", "htb", "rate", "10gbit"])?;
-        tc(&["qdisc", "add", "dev", ap, "handle", "ffff:", "ingress"])?;
-        for (i, (ip, mbps)) in limits.iter().enumerate() {
-            let ip: std::net::Ipv4Addr = ip.parse().map_err(|_| HotspotError::command(bin::TC, format!("bad client IP {ip}")))?;
-            let host = format!("{ip}/32");
-            let class = format!("1:{:x}", i + 16);
-            let rate = format!("{mbps}mbit");
-            tc(&["class", "add", "dev", ap, "parent", "1:", "classid", &class, "htb", "rate", &rate, "ceil", &rate])?;
-            tc(&["filter", "add", "dev", ap, "parent", "1:", "protocol", "ip", "prio", "1", "u32", "match", "ip", "dst", &host, "flowid", &class])?;
-            tc(&["filter", "add", "dev", ap, "parent", "ffff:", "protocol", "ip", "prio", "1", "u32", "match", "ip", "src", &host,
-                "police", "rate", &rate, "burst", "64k", "drop", "flowid", ":1"])?;
-        }
-        Ok(())
+        steps.iter().try_for_each(|step| run_unit(bin::TC, &step.split(' ').collect::<Vec<_>>()))
     }
 
     fn forward_blocked(&self) -> bool {
@@ -411,6 +418,18 @@ mod tests {
         // everything else from ap0 stays dropped, after the portal's port was accepted
         assert!(open.contains("host_input iifname ap0 tcp dport 8080 accept\n"));
         assert!(open.ends_with("host_input iifname ap0 drop\n"));
+    }
+
+    #[test]
+    fn speed_limits_follow_the_mac() {
+        let mac = "00:00:5e:00:53:01".to_string();
+        let steps = tc_steps("ap0", &[(mac.clone(), 5)]).unwrap();
+        assert!(steps.contains(&format!("filter add dev ap0 parent 1: protocol ip prio 1 flower dst_mac {mac} classid 1:10")));
+        assert!(steps.last().unwrap().contains(&format!("src_mac {mac} action police rate 5mbit")));
+        assert!(steps.iter().all(|s| !s.contains("  ")));
+        assert!(tc_steps("ap0", &[]).unwrap().is_empty());
+        // SystemBackend::tc_limits stops here, before touching the existing limits
+        assert!(tc_steps("ap0", &[(mac, 5), ("x".into(), 5)]).is_err());
     }
 
     #[test]

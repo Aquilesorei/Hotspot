@@ -54,8 +54,7 @@ pub(crate) const AP_STA_CONNECTED: &str = "AP-STA-CONNECTED";
 pub(crate) const AP_STA_DISCONNECTED: &str = "AP-STA-DISCONNECTED";
 pub(crate) const AP_STA_PSK_MISMATCH: &str = "AP-STA-POSSIBLE-PSK-MISMATCH";
 
-// dnsmasq log: `DHCPACK(ap0) <ip> <mac> [hostname]`
-pub(crate) const DHCPACK: &str = "DHCPACK(";
+pub(crate) const DNSMASQ_DHCP_TAG: &str = "dnsmasq-dhcp";
 
 // Profile validation
 pub(crate) const SSID_LEN: RangeInclusive<usize> = 1..=32;
