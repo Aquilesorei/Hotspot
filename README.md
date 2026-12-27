@@ -72,4 +72,7 @@ cargo test --workspace
 
 ## License
 
-No license has been chosen yet.
+[MIT](LICENSE). The app uses Slint under its
+[royalty-free license](https://github.com/slint-ui/slint/blob/master/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md).
+
+[![Made with Slint](https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png)](https://slint.dev)

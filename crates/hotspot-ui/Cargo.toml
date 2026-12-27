@@ -3,6 +3,7 @@
 name = "hotspot-ui"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [dependencies]
 hotspot-core.workspace = true
