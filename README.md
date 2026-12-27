@@ -51,6 +51,13 @@ Portal coupons and sessions are stored in `/var/lib/hotspot/portal`. Names and p
 - **Each other**: yes on a standard network, no on a portal network.
 - **The upstream private network** (its router, other machines on it): yes, like internet access.
 
+## What stays after stopping
+
+Stopping removes the access point, the firewall rules and the DHCP server. IPv4 forwarding
+(`net.ipv4.ip_forward`) stays on until the next reboot: Docker or a VPN may have started using it in the
+meantime, and turning it off would cut their network. To turn it off yourself:
+`sudo sysctl -w net.ipv4.ip_forward=0`.
+
 ## Command line
 
 ```bash

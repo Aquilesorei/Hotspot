@@ -72,7 +72,6 @@ struct RunState {
     freq_mhz: u32,
     hostapd_pid: Option<u32>,
     dnsmasq_pid: Option<u32>,
-    prev_ip_forward: Option<bool>,
     created: Created,
 }
 
@@ -240,10 +239,8 @@ impl<B: NetworkBackend> Hotspot<B> {
 
         self.st().created.addr = true;
         self.backend.add_addr(AP, &p.gateway_cidr())?;
-        let prev = self.backend.get_ip_forward()?;
-        self.st().prev_ip_forward = Some(prev);
         self.save()?;
-        self.backend.set_ip_forward(true)?;
+        self.backend.enable_ip_forward()?;
 
         if self.backend.firewalld_running() {
             self.st().created.firewalld_zone = Some(ZONE.into());
@@ -958,9 +955,6 @@ impl<B: NetworkBackend> Hotspot<B> {
                 warn(b.firewalld_remove_iface(zone, &st.ap_iface));
             }
         }
-        if let Some(prev) = st.prev_ip_forward {
-            warn(b.set_ip_forward(prev));
-        }
         if st.created.ap_iface {
             warn(b.delete_ap_iface(&st.ap_iface)); // also removes the IP address
         }
@@ -1124,7 +1118,6 @@ mod tests {
     #[derive(Debug, Default, PartialEq)]
     struct World {
         iface: bool,
-        ip_forward: bool,
         fw: bool,
         nft: bool,
         rules: Vec<String>,
@@ -1143,6 +1136,7 @@ mod tests {
         fail: Option<&'static str>,
         freq: Cell<u32>, // 0 = uplink not connected
         iw_fails: Cell<bool>,
+        ip_forward: Cell<bool>, // not in World: it outlives the hotspot
         docker: Option<bool>, // None = no iptables; Some(false) = no DOCKER-USER chain
         blocked: bool,
         running: bool,
@@ -1150,7 +1144,7 @@ mod tests {
 
     impl Mock {
         fn new() -> Self {
-            Self { calls: RefCell::default(), w: RefCell::default(), fail: None, freq: Cell::new(2427), iw_fails: Cell::new(false), docker: Some(true), blocked: true, running: false }
+            Self { calls: RefCell::default(), w: RefCell::default(), fail: None, freq: Cell::new(2427), iw_fails: Cell::new(false), ip_forward: Cell::new(false), docker: Some(true), blocked: true, running: false }
         }
         fn failing(step: &'static str) -> Self {
             Self { fail: Some(step), ..Self::new() }
@@ -1221,12 +1215,9 @@ mod tests {
         fn add_addr(&self, _: &str, _: &str) -> Result<()> {
             self.hit("add_addr")
         }
-        fn get_ip_forward(&self) -> Result<bool> {
-            Ok(self.w.borrow().ip_forward)
-        }
-        fn set_ip_forward(&self, on: bool) -> Result<()> {
-            self.hit("set_ip_forward")?;
-            self.w.borrow_mut().ip_forward = on;
+        fn enable_ip_forward(&self) -> Result<()> {
+            self.hit("enable_ip_forward")?;
+            self.ip_forward.set(true);
             Ok(())
         }
         fn firewalld_running(&self) -> bool {
@@ -1389,7 +1380,7 @@ mod tests {
         "link_up",
         "spawn_hostapd",
         "add_addr",
-        "set_ip_forward",
+        "enable_ip_forward",
         "firewalld_add_iface",
         "nft_install_nat",
         "iptables -S",
@@ -1418,6 +1409,7 @@ mod tests {
 
         h.stop().unwrap();
         assert!(clean(&h));
+        assert!(h.backend().ip_forward.get(), "Docker or a VPN may rely on it by now");
         assert_eq!(h.status().state, HotspotState::Stopped);
         h.stop().unwrap();
     }
@@ -1433,7 +1425,7 @@ mod tests {
             "spawn_hostapd",
             "hostapd dies",
             "add_addr",
-            "set_ip_forward",
+            "enable_ip_forward",
             "firewalld_add_iface",
             "nft_install_nat",
             "iptables -I",
@@ -1641,7 +1633,7 @@ mod tests {
         fs::write(
             h.state_path(),
             r#"{"uplink_iface":"wlo1","ap_iface":"ap0","channel":4,"freq_mhz":2427,
-                "hostapd_pid":4242,"dnsmasq_pid":null,"prev_ip_forward":null,
+                "hostapd_pid":4242,"dnsmasq_pid":null,
                 "created":{"ap_iface":true,"addr":false,"firewalld_zone":null,"nft_table":true,"docker_rules":false}}"#,
         )
         .unwrap();
@@ -1658,7 +1650,7 @@ mod tests {
     #[test]
     fn previous_run_live_or_stale() {
         let stale = r#"{"uplink_iface":"wlo1","ap_iface":"ap0","channel":4,"freq_mhz":2427,
-            "hostapd_pid":4242,"dnsmasq_pid":4243,"prev_ip_forward":null,
+            "hostapd_pid":4242,"dnsmasq_pid":4243,
             "created":{"ap_iface":true,"addr":false,"firewalld_zone":null,"nft_table":true,"docker_rules":false}}"#;
 
         let mut h = hotspot(Mock { running: true, ..Mock::new() });

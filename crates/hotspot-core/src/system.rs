@@ -197,12 +197,8 @@ impl NetworkBackend for SystemBackend {
         run_unit(bin::IP, &["addr", "add", cidr, "dev", iface])
     }
 
-    fn get_ip_forward(&self) -> Result<bool> {
-        Ok(fs::read_to_string(IP_FORWARD)?.trim() == "1")
-    }
-
-    fn set_ip_forward(&self, on: bool) -> Result<()> {
-        Ok(fs::write(IP_FORWARD, if on { "1\n" } else { "0\n" })?)
+    fn enable_ip_forward(&self) -> Result<()> {
+        Ok(fs::write(IP_FORWARD, "1")?)
     }
 
     fn firewalld_running(&self) -> bool {

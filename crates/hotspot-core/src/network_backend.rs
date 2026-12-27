@@ -26,8 +26,8 @@ pub trait NetworkBackend {
     fn link_up(&self, iface: &str) -> Result<()>;
     fn add_addr(&self, iface: &str, cidr: &str) -> Result<()>;
 
-    fn get_ip_forward(&self) -> Result<bool>;
-    fn set_ip_forward(&self, on: bool) -> Result<()>;
+    /// Never undone: Docker or a VPN may have come to rely on it since, and there is no way to know.
+    fn enable_ip_forward(&self) -> Result<()>;
 
     fn firewalld_running(&self) -> bool;
     fn firewalld_add_iface(&self, zone: &str, iface: &str) -> Result<()>;
