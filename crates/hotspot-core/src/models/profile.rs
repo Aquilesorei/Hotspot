@@ -342,11 +342,22 @@ impl ProfileStore {
             fs::create_dir_all(dir)?;
         }
         let s = toml::to_string(self).map_err(E::invalid_profile)?;
-        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
-        f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        f.write_all(s.as_bytes())?;
-        Ok(())
+        let target = fs::canonicalize(path).unwrap_or_else(|_| path.into()); // keep a symlinked file linked
+        // the app and the CLI may save at the same time
+        let tmp = target.with_extension(format!("{}.tmp", std::process::id()));
+        let written = write_synced(&tmp, &s).and_then(|()| fs::rename(&tmp, &target));
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        Ok(written?)
     }
+}
+
+fn write_synced(path: &Path, content: &str) -> std::io::Result<()> {
+    let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
+    f.set_permissions(fs::Permissions::from_mode(0o600))?;
+    f.write_all(content.as_bytes())?;
+    f.sync_all()
 }
 
 #[cfg(test)]
@@ -443,6 +454,29 @@ mod tests {
     fn toml_defaults() {
         let s: ProfileStore = toml::from_str("[[profile]]\nname='m'\nssid='TestHS'\npassphrase='motdepasse123'\n").unwrap();
         assert_eq!(s.profiles[0].gateway_cidr(), "192.168.12.1/24");
+    }
+
+    #[test]
+    fn saving_replaces_the_file_in_one_step() {
+        let dir = std::env::temp_dir().join(format!("hs-atomic-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (file, link) = (dir.join("real.toml"), dir.join("profiles.toml"));
+        ProfileStore::store("home", "TestHS", "motdepasse123", Some(&file)).unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // a reader that opened the file before the save still sees all of the old one
+        let mut before = fs::File::open(&file).unwrap();
+        ProfileStore::store("home", "NewName", "motdepasse123", Some(&link)).unwrap();
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut before, &mut old).unwrap();
+        assert!(old.contains("TestHS"));
+
+        assert_eq!(ProfileStore::get("home", Some(&file)).unwrap().ssid, "NewName");
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2, "no temporary file left");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
