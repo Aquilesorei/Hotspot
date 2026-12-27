@@ -53,6 +53,42 @@ fn install_unmanaged_conf(conf_path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+/// The `nft` commands that build our table, one argument list each.
+fn nat_steps(uplink: &str) -> Vec<Vec<String>> {
+    let cut_ifaces = format!("@{CUT_IFACES_SET}");
+    let cut_macs = format!("@{CUT_MACS_SET}");
+    let usage_down = format!("@{USAGE_DOWN_SET}");
+    let usage_up = format!("@{USAGE_UP_SET}");
+    let steps: [&[&str]; 19] = [
+        &["add", "table", "ip", NAT_TABLE],
+        &["add", "chain", "ip", NAT_TABLE, "post", "{ type nat hook postrouting priority 100; }"],
+        &["add", "rule", "ip", NAT_TABLE, "post", "oifname", uplink, "masquerade"],
+        &["add", "set", "ip", NAT_TABLE, CUT_IFACES_SET, "{ type ifname; }"],
+        &["add", "set", "ip", NAT_TABLE, CUT_MACS_SET, "{ type ether_addr; }"],
+        // a drop in any forward chain is final, even if Docker's chain accepts
+        &["add", "chain", "ip", NAT_TABLE, FWD_CHAIN, "{ type filter hook forward priority 0; }"],
+        // ports published by Docker (and other bridges) are reached through forward, not input:
+        // the filter in host_input never sees that traffic
+        &["add", "rule", "ip", NAT_TABLE, FWD_CHAIN, "iifname", AP_IFACE, "oifname", "!=", uplink, "drop"],
+        &["add", "rule", "ip", NAT_TABLE, FWD_CHAIN, "iifname", &cut_ifaces, "drop"],
+        &["add", "rule", "ip", NAT_TABLE, FWD_CHAIN, "ether", "saddr", &cut_macs, "drop"],
+        // after the drops, so cut traffic isn't counted
+        &["add", "set", "ip", NAT_TABLE, USAGE_DOWN_SET, "{ type ipv4_addr; size 65535; flags dynamic; }"],
+        &["add", "set", "ip", NAT_TABLE, USAGE_UP_SET, "{ type ipv4_addr; size 65535; flags dynamic; }"],
+        &["add", "rule", "ip", NAT_TABLE, FWD_CHAIN, "oifname", AP_IFACE, "update", &usage_down, "{ ip daddr counter }"],
+        &["add", "rule", "ip", NAT_TABLE, FWD_CHAIN, "iifname", AP_IFACE, "update", &usage_up, "{ ip saddr counter }"],
+        // clients may only reach DHCP and DNS on this computer: the firewalld zone `trusted`
+        // would otherwise expose every local service (SSH, dev servers…)
+        &["add", "chain", "ip", NAT_TABLE, INPUT_CHAIN, "{ type filter hook input priority 0; }"],
+        &["add", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", AP_IFACE, "ct", "state", "established,related", "accept"],
+        &["add", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", AP_IFACE, "udp", "dport", "{ 53, 67 }", "accept"],
+        &["add", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", AP_IFACE, "tcp", "dport", "53", "accept"],
+        &["add", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", AP_IFACE, "icmp", "type", "echo-request", "accept"],
+        &["add", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", AP_IFACE, "drop"],
+    ];
+    steps.iter().map(|step| step.iter().map(|arg| arg.to_string()).collect()).collect()
+}
+
 fn nft_set_element(set: &str, value: &str, add: bool) -> Result<()> {
     let op = if add { "add" } else { "delete" };
     fw_run(bin::NFT, &[op, "element", "ip", NAT_TABLE, set, "{", value, "}"])
@@ -172,35 +208,7 @@ impl NetworkBackend for SystemBackend {
 
     fn nft_install_nat(&self, uplink: &str) -> Result<()> {
         let _ = run(bin::NFT, &["delete", "table", "ip", NAT_TABLE]);
-        let cut_ifaces = format!("@{CUT_IFACES_SET}");
-        let cut_macs = format!("@{CUT_MACS_SET}");
-        let usage_down = format!("@{USAGE_DOWN_SET}");
-        let usage_up = format!("@{USAGE_UP_SET}");
-        let steps: [&[&str]; 18] = [
-            &["add", "table", "ip", NAT_TABLE],
-            &["add", "chain", "ip", NAT_TABLE, "post", "{ type nat hook postrouting priority 100; }"],
-            &["add", "rule", "ip", NAT_TABLE, "post", "oifname", uplink, "masquerade"],
-            &["add", "set", "ip", NAT_TABLE, CUT_IFACES_SET, "{ type ifname; }"],
-            &["add", "set", "ip", NAT_TABLE, CUT_MACS_SET, "{ type ether_addr; }"],
-            // a drop in any forward chain is final, even if Docker's chain accepts
-            &["add", "chain", "ip", NAT_TABLE, FWD_CHAIN, "{ type filter hook forward priority 0; }"],
-            &["add", "rule", "ip", NAT_TABLE, FWD_CHAIN, "iifname", &cut_ifaces, "drop"],
-            &["add", "rule", "ip", NAT_TABLE, FWD_CHAIN, "ether", "saddr", &cut_macs, "drop"],
-            // after the drops, so cut traffic isn't counted
-            &["add", "set", "ip", NAT_TABLE, USAGE_DOWN_SET, "{ type ipv4_addr; size 65535; flags dynamic; }"],
-            &["add", "set", "ip", NAT_TABLE, USAGE_UP_SET, "{ type ipv4_addr; size 65535; flags dynamic; }"],
-            &["add", "rule", "ip", NAT_TABLE, FWD_CHAIN, "oifname", AP_IFACE, "update", &usage_down, "{ ip daddr counter }"],
-            &["add", "rule", "ip", NAT_TABLE, FWD_CHAIN, "iifname", AP_IFACE, "update", &usage_up, "{ ip saddr counter }"],
-            // clients may only reach DHCP and DNS on this computer: the firewalld zone `trusted`
-            // would otherwise expose every local service (SSH, dev servers…)
-            &["add", "chain", "ip", NAT_TABLE, INPUT_CHAIN, "{ type filter hook input priority 0; }"],
-            &["add", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", AP_IFACE, "ct", "state", "established,related", "accept"],
-            &["add", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", AP_IFACE, "udp", "dport", "{ 53, 67 }", "accept"],
-            &["add", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", AP_IFACE, "tcp", "dport", "53", "accept"],
-            &["add", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", AP_IFACE, "icmp", "type", "echo-request", "accept"],
-            &["add", "rule", "ip", NAT_TABLE, INPUT_CHAIN, "iifname", AP_IFACE, "drop"],
-        ];
-        steps.iter().try_for_each(|args| fw_run(bin::NFT, args))
+        nat_steps(uplink).iter().try_for_each(|step| fw_run(bin::NFT, &step.iter().map(String::as_str).collect::<Vec<_>>()))
     }
 
     fn nft_remove_nat(&self) -> Result<()> {
@@ -367,6 +375,14 @@ impl NetworkBackend for SystemBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clients_are_only_forwarded_to_the_uplink() {
+        let steps: Vec<String> = nat_steps("wlo1").iter().map(|step| step.join(" ")).collect();
+        let forward: Vec<&String> = steps.iter().filter(|s| s.starts_with("add rule ip hsnat clients")).collect();
+        assert_eq!(forward[0], "add rule ip hsnat clients iifname ap0 oifname != wlo1 drop");
+        assert!(!forward.iter().any(|s| s.contains("accept")));
+    }
 
     #[test]
     fn unmanaged_conf_already_in_place_does_nothing() {

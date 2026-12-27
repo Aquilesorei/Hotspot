@@ -41,6 +41,13 @@ passwords included, in plain text.
 Portal coupons and sessions are stored in `/var/lib/hotspot/portal`. Names and phone numbers are erased
 30 days after a session ends.
 
+## What devices can reach
+
+- **Internet**: yes, through the upstream Wi-Fi. On a portal network, only after entering a coupon.
+- **This computer**: only DHCP, DNS, ping and the portal page.
+- **Containers and virtual machines** on this computer: no, even on ports published by Docker.
+- **The upstream private network** (its router, other machines on it): yes, like internet access.
+
 ## Command line
 
 ```bash
