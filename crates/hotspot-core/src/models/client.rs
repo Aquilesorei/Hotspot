@@ -56,7 +56,9 @@ pub struct DeviceUsage {
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     Restarted { channel: u32, freq_mhz: u32 },
+    /// The hotspot is down and waits for the uplink.
     UplinkLost { iface: String },
+    UplinkRestored { ssid: Option<String>, channel: u32, freq_mhz: u32 },
     WrongPassword { mac: String },
     Clients { clients: Vec<Client> },
     InternetCutAll { cut: bool },
@@ -77,7 +79,12 @@ impl fmt::Display for Event {
                 f,
                 "uplink moved to channel {channel} ({freq_mhz} MHz): hotspot restarted, clients were disconnected"
             ),
-            Event::UplinkLost { iface } => write!(f, "uplink {iface} lost: hotspot stopped"),
+            Event::UplinkLost { iface } => write!(f, "uplink {iface} lost: hotspot paused until it is back"),
+            Event::UplinkRestored { ssid, channel, freq_mhz } => write!(
+                f,
+                "uplink back ({}) on channel {channel} ({freq_mhz} MHz): hotspot restarted",
+                ssid.as_deref().unwrap_or("?")
+            ),
             Event::WrongPassword { mac } => {
                 write!(f, "{mac} used the wrong password: forget the network on the device, then reconnect")
             }

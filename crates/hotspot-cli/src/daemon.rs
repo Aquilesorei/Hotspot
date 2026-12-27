@@ -77,7 +77,7 @@ pub fn run() -> anyhow::Result<()> {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => anyhow::bail!("socket listener stopped"),
         }
-        if hotspot.status().state == HotspotState::Running {
+        if hotspot.status().state.is_on() {
             if last_tick.elapsed() >= TICK {
                 last_tick = Instant::now();
                 match hotspot.poll() {
@@ -86,7 +86,7 @@ pub fn run() -> anyhow::Result<()> {
                 }
             }
             out.extend(hotspot.take_events().iter().map(to_json));
-            if hotspot.status().state != HotspotState::Running {
+            if !hotspot.status().state.is_on() {
                 let _ = hotspot.stop();
                 running_profile = None;
                 out.push(json!({ "event": "stopped" }));
@@ -110,7 +110,7 @@ fn handle_line(hotspot: &mut Hotspot<hotspot_core::SystemBackend>, running: &mut
     match value["cmd"].as_str() {
         Some("status") => return vec![json!({ "event": "hello", "status": hotspot.status(), "profile": running })],
         // another client already started it: say so without telling everyone it stopped
-        Some("start") if hotspot.status().state == HotspotState::Running => {
+        Some("start") if hotspot.status().state.is_on() => {
             return error(format!("hotspot already running with profile {}", running.as_deref().unwrap_or("?")))
         }
         Some("start") => {

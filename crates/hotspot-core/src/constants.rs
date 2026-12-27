@@ -98,8 +98,10 @@ pub(crate) const PASSPHRASE_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJ
 // Timeouts and limits
 pub(crate) const TICK: Duration = Duration::from_secs(2);
 pub(crate) const HOSTAPD_TIMEOUT: Duration = Duration::from_secs(10);
-/// Consecutive failed `uplink_info` ticks before declaring the upstream Wi-Fi lost,
-/// so brief roams, background scans, or transient `iw` errors don't stop the hotspot.
+/// `NM_DEVICE_STATE_ACTIVATED`: the interface is fully connected.
+pub(crate) const NM_ACTIVATED: u32 = 100;
+/// Consecutive ticks where NetworkManager says "not connected" before declaring the upstream
+/// Wi-Fi lost, so brief roams don't pause the hotspot.
 /// Each tick is TICK seconds, so this is UPLINK_LOSS_TICKS × TICK seconds of tolerance.
 pub(crate) const UPLINK_LOSS_TICKS: u32 = 10;
 /// Consecutive ticks that must report the *same* new frequency before the hotspot is

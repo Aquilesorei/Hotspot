@@ -2,6 +2,7 @@
 
 export component Tray inherits SystemTrayIcon {
     in property <bool> running;
+    in property <bool> waiting;
     in property <bool> can-start;
     in property <bool> busy;
     in-out property <bool> autostart;
@@ -11,7 +12,7 @@ export component Tray inherits SystemTrayIcon {
     callback quit();
     icon: @image-url("icons/app.svg");
     title: "Hotspot";
-    tooltip: busy ? "Hotspot: starting…" : running ? "Hotspot is on" : "Hotspot is off";
+    tooltip: busy ? "Hotspot: starting…" : waiting ? "Hotspot: waiting for the upstream Wi-Fi" : running ? "Hotspot is on" : "Hotspot is off";
     clicked => { root.show-window(); }
     Menu {
         MenuItem {

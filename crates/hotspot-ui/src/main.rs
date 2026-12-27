@@ -549,9 +549,10 @@ fn on_event(app: &MainWindow, event: Value) {
     let state = app.global::<AppState>();
     match event["event"].as_str().unwrap_or_default() {
         "starting" => set_phase(app, Phase::Starting),
-        "hello" if event["status"]["state"] == "running" => {
+        "hello" if ["running", "waiting_uplink"].iter().any(|s| event["status"]["state"] == *s) => {
             state.set_running_profile(event["profile"].as_str().unwrap_or_default().into());
-            set_phase(app, Phase::Running);
+            let waiting = event["status"]["state"] == "waiting_uplink";
+            set_phase(app, if waiting { Phase::Waiting } else { Phase::Running });
             refresh_portal(app);
             // blocks made while no window was open (e.g. a guest whose time ran out) get saved now
             let blocked: Vec<Blocked> = serde_json::from_value(event["status"]["blocked"].clone()).unwrap_or_default();
@@ -622,8 +623,24 @@ fn on_event(app: &MainWindow, event: Value) {
             push_notice(app, "channel-changed", NoticeKind::Info, "Hotspot restarted", &body, true);
         }
         "uplink_lost" => {
-            let body = format!("The connection to {} was lost, so the hotspot was turned off.", state.get_upstream().ssid);
-            push_notice(app, "upstream-lost", NoticeKind::Warn, "Hotspot stopped", &body, true);
+            set_phase(app, Phase::Waiting);
+            let mut up = state.get_upstream();
+            let body = format!("The connection to {} was lost. The hotspot turns back on when Wi-Fi is back.", up.ssid);
+            up.connected = false;
+            state.set_upstream(up);
+            push_notice(app, "upstream-lost", NoticeKind::Warn, "Hotspot paused", &body, true);
+        }
+        "uplink_restored" => {
+            set_phase(app, Phase::Running);
+            remove_notice(app, "upstream-lost");
+            let freq = event["freq_mhz"].as_u64().unwrap_or_default() as u32;
+            let mut up = state.get_upstream();
+            up.connected = true;
+            up.ssid = event["ssid"].as_str().unwrap_or_default().into();
+            up.channel = event["channel"].as_i64().unwrap_or_default() as i32;
+            (up.freq_mhz, up.band) = (freq as i32, band(freq).into());
+            state.set_upstream(up);
+            refresh_portal(app);
         }
         "error" => {
             let message = event["message"].as_str().unwrap_or_default();
@@ -665,6 +682,7 @@ fn handle_stopped(app: &MainWindow) {
     state.set_internet_cut_all(false);
     state.set_running_profile(SharedString::new());
     remove_notice(app, "forwarding");
+    remove_notice(app, "upstream-lost");
     remove_notices_with_prefix(app, "psk-");
     set_phase(app, if state.get_profiles().row_count() == 0 { Phase::NoProfile } else { Phase::Stopped });
     spawn_probe(app.as_weak());
@@ -1245,7 +1263,7 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_block, |_app, mac| send(json!({ "cmd": "block", "mac": mac.as_str() })));
     on!(on_unblock, |app, mac| {
         let state = app.global::<AppState>();
-        if state.get_phase() == Phase::Running && state.get_current().name == state.get_running_profile() {
+        if state.get_active() && state.get_current().name == state.get_running_profile() {
             send(json!({ "cmd": "unblock", "mac": mac.as_str() }));
         } else {
             unblock_offline(&app, &mac);
@@ -1254,7 +1272,7 @@ fn main() -> Result<(), slint::PlatformError> {
     on!(on_unblock_all, |app| {
         let state = app.global::<AppState>();
         let blocked: Vec<SharedString> = state.get_blocked().iter().map(|b| b.mac).collect();
-        if state.get_phase() == Phase::Running && state.get_current().name == state.get_running_profile() {
+        if state.get_active() && state.get_current().name == state.get_running_profile() {
             for mac in blocked {
                 send(json!({ "cmd": "unblock", "mac": mac.as_str() }));
             }
@@ -1481,7 +1499,7 @@ fn main() -> Result<(), slint::PlatformError> {
         move || {
             let Some(app) = weak.upgrade() else { return };
             let state = app.global::<AppState>();
-            if state.get_phase() == Phase::Running {
+            if state.get_active() {
                 set_phase(&app, Phase::Stopping);
                 send(json!({ "cmd": "stop" }));
             } else if state.get_can_start() {
@@ -1516,7 +1534,8 @@ fn main() -> Result<(), slint::PlatformError> {
         move || {
             let (Some(app), Some(tray)) = (weak.upgrade(), tray.upgrade()) else { return };
             let state = app.global::<AppState>();
-            tray.set_running(state.get_phase() == Phase::Running);
+            tray.set_running(state.get_active());
+            tray.set_waiting(state.get_phase() == Phase::Waiting);
             tray.set_autostart(state.get_autostart());
             tray.set_busy(state.get_busy() || state.get_phase() == Phase::Stopping);
             tray.set_can_start(state.get_can_start());

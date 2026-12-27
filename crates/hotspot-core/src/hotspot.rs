@@ -321,7 +321,7 @@ impl<B: NetworkBackend> Hotspot<B> {
         Status {
             state: self.state,
             uplink: self.uplink.clone(),
-            ap_channel: self.run.as_ref().map(|r| r.channel),
+            ap_channel: self.run.as_ref().filter(|_| self.state == HotspotState::Running).map(|r| r.channel),
             clients,
             internet_cut_all: self.cut_all,
             blocked: self.profile.as_ref().map(|p| p.blocked.clone()).unwrap_or_default(),
@@ -343,13 +343,17 @@ impl<B: NetworkBackend> Hotspot<B> {
         }
         match mac {
             None if cut != self.cut_all => {
-                self.backend.nft_cut_iface(AP, cut)?;
+                if self.state == HotspotState::Running {
+                    self.backend.nft_cut_iface(AP, cut)?;
+                }
                 self.cut_all = cut;
             }
             Some(mac) => {
                 let mac = normalize_mac(mac)?;
                 if cut != self.cut_macs.contains(&mac) {
-                    self.backend.nft_cut_mac(&mac, cut)?;
+                    if self.state == HotspotState::Running {
+                        self.backend.nft_cut_mac(&mac, cut)?;
+                    }
                     if cut {
                         self.cut_macs.insert(mac);
                     } else {
@@ -384,7 +388,9 @@ impl<B: NetworkBackend> Hotspot<B> {
         let name = self.live.lock().unwrap().leases.get(&mac).and_then(|(_, host)| host.clone());
         let profile = self.profile.as_mut().expect("profile is known while running");
         if block != profile.blocked.iter().any(|b| b.mac == mac) {
-            self.backend.block_client(&ctrl_dir, AP, &mac, block)?;
+            if self.state == HotspotState::Running {
+                self.backend.block_client(&ctrl_dir, AP, &mac, block)?;
+            }
             if block {
                 profile.blocked.push(BlockedDevice { mac, name });
             } else {
@@ -436,6 +442,9 @@ impl<B: NetworkBackend> Hotspot<B> {
 
     /// Limits are set per IP, which a device only has once DHCP answered: re-run on every tick.
     fn apply_speed(&mut self) -> Result<()> {
+        if self.state != HotspotState::Running {
+            return Ok(());
+        }
         let wanted: Vec<(String, u32)> = {
             let live = self.live.lock().unwrap();
             self.speed.iter().filter_map(|(mac, mbps)| live.leases.get(mac).map(|(ip, _)| (ip.clone(), *mbps))).collect()
@@ -686,8 +695,10 @@ impl<B: NetworkBackend> Hotspot<B> {
     }
 
     fn tick(&mut self) -> Result<Option<Event>> {
-        if self.state != HotspotState::Running {
-            return Ok(None);
+        match self.state {
+            HotspotState::Running => {}
+            HotspotState::WaitingUplink => return self.restart_if_uplink_is_back(),
+            HotspotState::Stopped | HotspotState::Failed => return Ok(None),
         }
         let exited = |c: &mut Option<Child>| c.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None)));
         let dead = if exited(&mut self.hostapd) {
@@ -705,14 +716,14 @@ impl<B: NetworkBackend> Hotspot<B> {
 
         let (iface, freq) = self.run.as_ref().map(|r| (r.uplink_iface.clone(), r.freq_mhz)).unwrap();
         match self.backend.uplink_info(&iface) {
-            Err(e) => {
+            Err(e @ HotspotError::UplinkNotConnected(_)) => {
                 self.uplink_misses += 1;
                 if self.uplink_misses >= UPLINK_LOSS_TICKS {
-                    self.stop()?;
-                    return Ok(Some(Event::UplinkLost { iface }));
+                    return Ok(Some(self.wait_for_uplink(iface)));
                 }
                 eprintln!("warning: uplink check failed ({}/{UPLINK_LOSS_TICKS}): {e}", self.uplink_misses);
             }
+            Err(e) => eprintln!("warning: could not check the uplink: {e}"),
             Ok(up) if up.freq_mhz != freq => {
                 self.uplink_misses = 0;
                 // Debounce: require FREQ_CHANGE_TICKS consecutive readings of the new
@@ -742,7 +753,10 @@ impl<B: NetworkBackend> Hotspot<B> {
                     }
                     self.restarts.push(now);
                     let p = self.profile.clone().expect("profile is known while Running");
-                    self.start(&p)?;
+                    match self.start(&p) {
+                        Err(HotspotError::UplinkNotConnected(iface)) => return Ok(Some(self.wait_for_uplink(iface))),
+                        started => started?,
+                    };
                     return Ok(Some(Event::Restarted { channel: confirmed_channel, freq_mhz: confirmed_freq }));
                 }
             }
@@ -804,7 +818,43 @@ impl<B: NetworkBackend> Hotspot<B> {
         Ok(None)
     }
 
-    /// Periodic work, about every `TICK` while running: the watcher, then what happened since.
+    /// Frees the radio, so the card can join a network on any channel. Cuts, limits and deadlines
+    /// stay in memory, portal sessions on disk.
+    fn wait_for_uplink(&mut self, iface: String) -> Event {
+        self.teardown();
+        self.run = Some(RunState { uplink_iface: iface.clone(), ..Default::default() });
+        self.state = HotspotState::WaitingUplink;
+        warn(self.save());
+        Event::UplinkLost { iface }
+    }
+
+    fn restart_if_uplink_is_back(&mut self) -> Result<Option<Event>> {
+        // `hotspot-cli stop` from another process removes the file
+        if !self.state_path().exists() {
+            self.stop()?;
+            return Ok(None);
+        }
+        let Ok(up) = self.backend.detect_wifi_iface().and_then(|iface| self.backend.uplink_info(&iface)) else {
+            return Ok(None);
+        };
+        let p = self.profile.clone().expect("profile is known while waiting");
+        self.teardown();
+        let Err(e) = self.start(&p) else {
+            return Ok(Some(Event::UplinkRestored { ssid: up.ssid, channel: up.channel, freq_mhz: up.freq_mhz }));
+        };
+        let now = Instant::now();
+        self.restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+        self.restarts.push(now);
+        if self.restarts.len() >= MAX_RESTARTS {
+            self.state = HotspotState::Failed;
+            return Err(e);
+        }
+        eprintln!("warning: could not restart after the uplink came back, trying again: {e}");
+        self.wait_for_uplink(up.iface);
+        Ok(None)
+    }
+
+    /// Periodic work, about every `TICK` while on: the watcher, then what happened since.
     pub fn poll(&mut self) -> Result<Vec<Event>> {
         let mut events: Vec<Event> = self.tick()?.into_iter().collect();
         events.extend(self.take_events());
@@ -874,7 +924,7 @@ impl<B: NetworkBackend> Hotspot<B> {
                 }
             }
             self.take_events().iter().for_each(&mut on_event);
-            if self.state != HotspotState::Running {
+            if !self.state.is_on() {
                 break;
             }
         }
@@ -1092,6 +1142,7 @@ mod tests {
         w: RefCell<World>,
         fail: Option<&'static str>,
         freq: Cell<u32>, // 0 = uplink not connected
+        iw_fails: Cell<bool>,
         docker: Option<bool>, // None = no iptables; Some(false) = no DOCKER-USER chain
         blocked: bool,
         running: bool,
@@ -1099,7 +1150,7 @@ mod tests {
 
     impl Mock {
         fn new() -> Self {
-            Self { calls: RefCell::default(), w: RefCell::default(), fail: None, freq: Cell::new(2427), docker: Some(true), blocked: true, running: false }
+            Self { calls: RefCell::default(), w: RefCell::default(), fail: None, freq: Cell::new(2427), iw_fails: Cell::new(false), docker: Some(true), blocked: true, running: false }
         }
         fn failing(step: &'static str) -> Self {
             Self { fail: Some(step), ..Self::new() }
@@ -1122,6 +1173,9 @@ mod tests {
         }
         fn uplink_info(&self, iface: &str) -> Result<UplinkInfo> {
             self.hit("uplink_info")?;
+            if self.iw_fails.get() {
+                return Err(HotspotError::command("iw", "injected"));
+            }
             let f = self.freq.get();
             if f == 0 {
                 return Err(HotspotError::UplinkNotConnected(iface.into()));
@@ -1447,7 +1501,7 @@ mod tests {
     }
 
     #[test]
-    fn tick_restarts_on_channel_change_and_stops_on_uplink_loss() {
+    fn tick_restarts_on_channel_change_and_pauses_on_uplink_loss() {
         let mut h = hotspot(Mock::new());
         h.start(&profile()).unwrap();
 
@@ -1485,13 +1539,98 @@ mod tests {
         assert_eq!(h.tick().unwrap(), None);
         assert_eq!(h.status().state, HotspotState::Running);
 
-        // --- Sustained uplink loss for UPLINK_LOSS_TICKS does stop the hotspot ---
+        // --- Sustained uplink loss for UPLINK_LOSS_TICKS does pause the hotspot ---
         h.backend().freq.set(0);
         for _ in 1..UPLINK_LOSS_TICKS {
             assert_eq!(h.tick().unwrap(), None);
             assert_eq!(h.status().state, HotspotState::Running);
         }
         assert!(h.tick().unwrap().unwrap().to_string().contains("lost"));
+        assert_eq!(h.status().state, HotspotState::WaitingUplink);
+        assert_eq!(*h.backend().w.borrow(), World::default());
+    }
+
+    fn lose_uplink(h: &mut Hotspot<Mock>) {
+        h.backend().freq.set(0);
+        for _ in 0..UPLINK_LOSS_TICKS {
+            h.tick().unwrap();
+        }
+        assert_eq!(h.status().state, HotspotState::WaitingUplink);
+        assert_eq!(*h.backend().w.borrow(), World::default());
+    }
+
+    #[test]
+    fn restarts_with_the_same_restrictions_when_the_uplink_is_back() {
+        let mut h = hotspot(Mock::new());
+        h.start(&profile()).unwrap();
+        let mac = "00:00:5e:00:53:02";
+        h.live.lock().unwrap().leases.insert(mac.into(), ("192.168.12.100".into(), None));
+        h.set_internet_cut(Some(mac), true).unwrap();
+        h.set_speed_limit(mac, Some(5)).unwrap();
+        h.set_time_limit(mac, Some(30)).unwrap();
+
+        lose_uplink(&mut h);
+        assert!(matches!(h.start(&profile()), Err(HotspotError::AlreadyRunning)));
+        // changes made while waiting are applied on return
+        h.set_internet_cut(None, true).unwrap();
+        h.set_blocked("aa:bb:cc:dd:ee:ff", true).unwrap();
+        assert_eq!(h.tick().unwrap(), None);
+        assert_eq!(*h.backend().w.borrow(), World::default());
+
+        h.backend().freq.set(5180);
+        assert!(matches!(h.tick().unwrap(), Some(Event::UplinkRestored { channel: 36, .. })));
+        assert_eq!((h.status().state, h.status().ap_channel), (HotspotState::Running, Some(36)));
+        h.tick().unwrap();
+        let w = h.backend().w.borrow();
+        assert!(w.cut_all && w.cut_macs == [mac] && w.denied == ["aa:bb:cc:dd:ee:ff"]);
+        assert_eq!(w.tc, [("192.168.12.100".to_string(), 5)]);
+        assert!(h.deadlines.contains_key(mac));
+    }
+
+    #[test]
+    fn waiting_for_the_uplink_can_be_cancelled() {
+        let mut h = hotspot(Mock::new());
+        h.start(&profile()).unwrap();
+        lose_uplink(&mut h);
+        h.stop().unwrap();
+        assert!(clean(&h));
+
+        h.backend().freq.set(2427);
+        assert_eq!(h.tick().unwrap(), None);
+        assert_eq!(h.status().state, HotspotState::Stopped);
+
+        // `hotspot-cli stop` runs in another process
+        h.start(&profile()).unwrap();
+        lose_uplink(&mut h);
+        Hotspot::new(Mock::new(), h.runtime_dir.clone()).recover().unwrap();
+        h.backend().freq.set(2427);
+        h.tick().unwrap();
+        assert_eq!(h.status().state, HotspotState::Stopped);
+    }
+
+    #[test]
+    fn iw_failures_never_take_the_hotspot_down() {
+        let mut h = hotspot(Mock::new());
+        h.start(&profile()).unwrap();
+        h.backend().iw_fails.set(true);
+        for _ in 0..UPLINK_LOSS_TICKS * 2 {
+            assert_eq!(h.tick().unwrap(), None);
+        }
+        assert_eq!(h.status().state, HotspotState::Running);
+    }
+
+    #[test]
+    fn gives_up_when_the_restart_keeps_failing() {
+        let mut h = hotspot(Mock::new());
+        h.start(&profile()).unwrap();
+        lose_uplink(&mut h);
+        h.backend().freq.set(5885); // disabled channel
+        for _ in 1..MAX_RESTARTS {
+            assert_eq!(h.tick().unwrap(), None);
+            assert_eq!(h.status().state, HotspotState::WaitingUplink);
+        }
+        assert!(matches!(h.tick(), Err(HotspotError::ChannelNotAllowedForAp { .. })));
+        assert_eq!(h.status().state, HotspotState::Failed);
         assert!(clean(&h));
     }
 
@@ -1711,6 +1850,12 @@ mod tests {
         let w = h.backend().w.borrow();
         assert!(w.portal && w.portal_allowed == [mac]);
         drop(w);
+
+        // the session survives an uplink loss
+        lose_uplink(&mut h);
+        h.backend().freq.set(2427);
+        h.tick().unwrap();
+        assert_eq!(h.backend().w.borrow().portal_allowed, [mac]);
 
         // time runs out
         h.portal.as_mut().unwrap().store.coupons.iter_mut().for_each(|c| c.expires = c.expires.map(|e| e - 3600));

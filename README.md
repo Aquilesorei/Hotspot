@@ -77,7 +77,10 @@ The hotspot has to use the same channel as the upstream Wi-Fi.
 
 - **Channel change**: once confirmed for about 6 seconds, the hotspot restarts on the new channel and
   devices are disconnected. After 3 restarts within a minute, the next change stops it with an error.
-- **Connection lost**: the hotspot stops after about 20 seconds without upstream. Shorter drops are ignored.
+- **Connection lost**: after about 20 seconds without upstream, as confirmed by NetworkManager, the hotspot
+  turns off and waits. It turns back on when Wi-Fi is back, on any channel, with the same cuts, limits,
+  blocked devices and portal sessions. Stop the hotspot to cancel the wait. If it can't turn back on after
+  3 tries within a minute, it stops with an error.
 
 ## Development
 

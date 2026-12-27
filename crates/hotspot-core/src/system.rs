@@ -14,7 +14,7 @@ use crate::parse;
 use crate::portal_http::{PageInfo, PortalRequest, PortalServer};
 use crate::constants::{PORTAL_HOSTNAME, 
     bin, AP_IFACE, ARP_TABLE, CUT_IFACES_SET, CUT_MACS_SET, PORTAL_ALLOWED_SET, PORTAL_CHAIN, USAGE_DOWN_SET, USAGE_UP_SET, DHCP_LEASE, FWD_CHAIN, INPUT_CHAIN, IP_FORWARD, KILL_POLL, KILL_TIMEOUT, NAT_TABLE,
-    NM_UNMANAGED_CONF_PATH,
+    NM_ACTIVATED, NM_UNMANAGED_CONF_PATH,
 };
 use crate::runner::{command, run, run_ok, run_unit, succeeds};
 
@@ -89,6 +89,15 @@ fn nat_steps(uplink: &str) -> Vec<Vec<String>> {
     steps.iter().map(|step| step.iter().map(|arg| arg.to_string()).collect()).collect()
 }
 
+/// `UplinkNotConnected` only when NetworkManager says so: the caller tears the hotspot down on it.
+fn nm_active_connection(iface: &str, nmcli_output: &str) -> Result<Option<String>> {
+    match parse::nm_device_info(nmcli_output) {
+        Some((NM_ACTIVATED, connection)) => Ok(connection),
+        Some(_) => Err(HotspotError::UplinkNotConnected(iface.into())),
+        None => Err(HotspotError::command("nmcli device show", format!("no state for {iface}"))),
+    }
+}
+
 fn nft_set_element(set: &str, value: &str, add: bool) -> Result<()> {
     let op = if add { "add" } else { "delete" };
     fw_run(bin::NFT, &[op, "element", "ip", NAT_TABLE, set, "{", value, "}"])
@@ -107,35 +116,18 @@ impl NetworkBackend for SystemBackend {
 
     fn uplink_info(&self, iface: &str) -> Result<UplinkInfo> {
         let info = parse::iw_info(&run_ok(bin::IW, &["dev", iface, "info"])?.stdout);
-        let not_connected = || HotspotError::UplinkNotConnected(iface.into());
-        let (channel, freq_mhz, width_mhz) = info.channel.ok_or_else(not_connected)?;
-
-        let link_out = run_ok(bin::IW, &["dev", iface, "link"])?.stdout;
-        let (ssid, bssid) = match parse::iw_link(&link_out) {
-            Some(pair) => pair,
-            None => {
-                // iw says "Not connected." – cross-check with NetworkManager before trusting it.
-                // During AP+STA background scans the managed iface briefly goes off-channel and
-                // iw transiently reports "Not connected." even though NM still holds the session.
-                let nm_out = run_ok(
-                    bin::NMCLI,
-                    &["-t", "-f", "GENERAL.STATE,GENERAL.CONNECTION", "device", "show", iface],
-                )
-                .map(|o| o.stdout)
-                .unwrap_or_default();
-                match parse::nm_device_info(&nm_out) {
-                    Some((100, conn)) => {
-                        // NM says activated: iw glitch; keep the hotspot alive using the NM name.
-                        eprintln!(
-                            "warning: iw says {iface} not connected but nmcli state=100 ({conn:?}); \
-                             treating as transient scan blip"
-                        );
-                        (Some(conn), None)
-                    }
-                    _ => return Err(not_connected()),
-                }
+        let link = parse::iw_link(&run_ok(bin::IW, &["dev", iface, "link"])?.stdout);
+        let (ssid, bssid) = match (info.channel, link) {
+            (Some(_), Some(pair)) => pair,
+            // background scans in AP+STA mode make iw report a lost connection for a moment
+            _ => {
+                let out = run_ok(bin::NMCLI, &["-t", "-f", "GENERAL.STATE,GENERAL.CONNECTION", "device", "show", iface])?;
+                (nm_active_connection(iface, &out.stdout)?, None)
             }
         };
+        let (channel, freq_mhz, width_mhz) = info.channel.ok_or_else(|| {
+            HotspotError::command(format!("iw dev {iface} info"), "no channel, but NetworkManager says connected")
+        })?;
 
         Ok(UplinkInfo {
             iface: iface.into(),
@@ -382,6 +374,17 @@ mod tests {
         let forward: Vec<&String> = steps.iter().filter(|s| s.starts_with("add rule ip hsnat clients")).collect();
         assert_eq!(forward[0], "add rule ip hsnat clients iifname ap0 oifname != wlo1 drop");
         assert!(!forward.iter().any(|s| s.contains("accept")));
+    }
+
+    #[test]
+    fn uplink_is_lost_only_when_network_manager_says_so() {
+        let connected = nm_active_connection("wlo1", "GENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:HomeWiFi\n");
+        assert_eq!(connected.unwrap().as_deref(), Some("HomeWiFi"));
+        for state in ["30 (disconnected)", "50 (connecting (configuring))"] {
+            let out = format!("GENERAL.STATE:{state}\nGENERAL.CONNECTION:--\n");
+            assert!(matches!(nm_active_connection("wlo1", &out), Err(HotspotError::UplinkNotConnected(_))));
+        }
+        assert!(matches!(nm_active_connection("wlo1", ""), Err(HotspotError::CommandFailed { .. })));
     }
 
     #[test]

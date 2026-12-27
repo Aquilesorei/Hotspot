@@ -4,7 +4,20 @@ use super::{BlockedDevice, Client, UplinkInfo};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum HotspotState { Stopped, Running, Failed }
+pub enum HotspotState {
+    Stopped,
+    Running,
+    /// The upstream Wi-Fi is gone: nothing runs, the hotspot starts again when it is back.
+    WaitingUplink,
+    Failed,
+}
+
+impl HotspotState {
+    /// Running, or about to run again by itself.
+    pub fn is_on(self) -> bool {
+        matches!(self, Self::Running | Self::WaitingUplink)
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]

@@ -207,9 +207,9 @@ export component Footer inherits Rectangle {
         padding-bottom: 16px;
         spacing: 8px;
         property <string> caption: AppState.phase == Phase.no-profile ? "Create a profile to start."
-            : AppState.phase == Phase.running && AppState.service ? "The hotspot keeps running when you close this window."
-            : AppState.phase == Phase.running && AppState.tray ? "Closing this window keeps the hotspot in the tray. Quit from the tray icon stops it."
-            : AppState.phase == Phase.running ? "Closing this window stops the hotspot."
+            : AppState.active && AppState.service ? "The hotspot keeps running when you close this window."
+            : AppState.active && AppState.tray ? "Closing this window keeps the hotspot in the tray. Quit from the tray icon stops it."
+            : AppState.active ? "Closing this window stops the hotspot."
             : AppState.phase == Phase.stopped && !AppState.upstream.connected ? "Connect to a Wi-Fi network to start."
             : AppState.phase == Phase.stopped && AppState.current.portal && !AppState.service
                 ? "Portal profiles need the background service: run ./install.sh --service." : "";
@@ -219,13 +219,13 @@ export component Footer inherits Rectangle {
             font-size: Theme.caption;
             horizontal-alignment: center;
         }
-        if AppState.phase == Phase.running || AppState.phase == Phase.stopping: Button {
+        if AppState.active || AppState.phase == Phase.stopping: Button {
             text: AppState.phase == Phase.stopping ? "Stopping…" : "Stop hotspot";
             kind: ButtonKind.danger;
-            enabled: AppState.phase == Phase.running;
+            enabled: AppState.active;
             clicked => { AppState.stop(); }
         }
-        if AppState.phase != Phase.running && AppState.phase != Phase.stopping: Button {
+        if !AppState.active && AppState.phase != Phase.stopping: Button {
             text: AppState.phase == Phase.authorizing ? "Waiting for authorization…" : AppState.phase == Phase.starting ? "Starting…" : "Start hotspot";
             enabled: AppState.can-start;
             clicked => { AppState.start(); }
@@ -253,15 +253,17 @@ export component MainView inherits VerticalLayout {
             if AppState.phase == Phase.no-profile: EmptyState { }
             if AppState.phase != Phase.no-profile: StatusCard {
                 kind: AppState.phase == Phase.running ? (AppState.internet-cut-all ? StatusKind.cut : StatusKind.on)
-                    : AppState.busy ? StatusKind.busy : StatusKind.off;
+                    : AppState.busy || AppState.phase == Phase.waiting ? StatusKind.busy : StatusKind.off;
                 title: AppState.unsupported == Unsupported.no-ap-sta && AppState.idle ? "Hotspot is unavailable"
                     : AppState.phase == Phase.authorizing ? "Waiting for authorization…"
                     : AppState.phase == Phase.starting ? "Starting hotspot…"
+                    : AppState.phase == Phase.waiting ? "Waiting for the upstream Wi-Fi…"
                     : AppState.phase == Phase.running && AppState.internet-cut-all ? "Internet is cut for everyone"
                     : AppState.phase == Phase.running ? "Hotspot is on" : "Hotspot is off";
                 subtitle: AppState.unsupported == Unsupported.no-ap-sta && AppState.idle ? "Your Wi-Fi card doesn't support this."
                     : AppState.phase == Phase.authorizing ? "Approve the system prompt to continue."
                     : AppState.phase == Phase.starting ? "This can take up to 10 seconds."
+                    : AppState.phase == Phase.waiting ? "The hotspot turns back on when the connection is back."
                     : AppState.phase == Phase.running && AppState.internet-cut-all
                         ? (AppState.clients.length == 1 ? "Hotspot is on · 1 device stays connected" : "Hotspot is on · \{AppState.clients.length} devices stay connected")
                     : AppState.phase == Phase.running

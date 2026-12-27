@@ -104,9 +104,8 @@ pub fn nft_set_counters(json: &str) -> HashMap<String, u64> {
 }
 
 /// Parse `nmcli -t -f GENERAL.STATE,GENERAL.CONNECTION device show <iface>`.
-/// Returns `(state_code, connection_name)` on success.
-/// NM_DEVICE_STATE_ACTIVATED == 100 means fully connected.
-pub fn nm_device_info(out: &str) -> Option<(u32, String)> {
+/// Returns `(state_code, connection_name)`; `None` when there is no state to read.
+pub fn nm_device_info(out: &str) -> Option<(u32, Option<String>)> {
     let mut state: Option<u32> = None;
     let mut connection: Option<String> = None;
     for line in out.lines().map(str::trim) {
@@ -119,7 +118,7 @@ pub fn nm_device_info(out: &str) -> Option<(u32, String)> {
             }
         }
     }
-    Some((state?, connection?))
+    Some((state?, connection))
 }
 
 /// `/proc/net/arp` -> MAC of `ip` on `iface` (`IP address  HW type  Flags  HW address  Mask  Device`).
@@ -199,15 +198,16 @@ Wiphy phy0
     #[test]
     fn nm_device_info_connected_and_not() {
         let connected = "GENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:HomeWiFi\n";
-        assert_eq!(nm_device_info(connected), Some((100, "HomeWiFi".into())));
+        assert_eq!(nm_device_info(connected), Some((100, Some("HomeWiFi".into()))));
 
         let disconnected = "GENERAL.STATE:30 (disconnected)\nGENERAL.CONNECTION:--\n";
-        // connection is "--" so nm_device_info should return None (no active connection)
-        assert_eq!(nm_device_info(disconnected), None);
+        assert_eq!(nm_device_info(disconnected), Some((30, None)));
 
         // Unavailable
         let unavailable = "GENERAL.STATE:20 (unavailable)\nGENERAL.CONNECTION:--\n";
-        assert_eq!(nm_device_info(unavailable), None);
+        assert_eq!(nm_device_info(unavailable), Some((20, None)));
+
+        assert_eq!(nm_device_info(""), None);
     }
 
     #[test]

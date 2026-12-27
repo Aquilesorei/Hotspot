@@ -1,7 +1,7 @@
 import { CheckBox, ComboBox, ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { Banner, Button, ButtonKind, Chip, Divider, FormField, NoticeKind } from "../components.slint";
-import { AppState, Dialog, Phase, Sheet } from "../state.slint";
+import { AppState, Dialog, Sheet } from "../state.slint";
 import { SheetHeader } from "sheet-header.slint";
 
 export component ProfileSheet inherits VerticalLayout {
@@ -167,7 +167,7 @@ export component ProfileSheet inherits VerticalLayout {
             if AppState.sheet == Sheet.profile-edit: Button {
                 text: "Delete profile";
                 kind: ButtonKind.secondary-danger;
-                enabled: !(AppState.phase == Phase.running && AppState.current.name == AppState.running-profile);
+                enabled: !(AppState.active && AppState.current.name == AppState.running-profile);
                 clicked => { AppState.dialog = Dialog.delete; }
             }
             Rectangle { horizontal-stretch: 1; }
