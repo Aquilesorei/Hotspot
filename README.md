@@ -7,6 +7,72 @@ Uses hostapd, dnsmasq, nftables and firewalld.
 - `hotspot-cli`: command line and background service
 - `hotspot-ui`: desktop app (Slint) with tray icon
 
-Profiles are either password-protected or open with a captive portal that asks for a coupon code.
+## Requirements
 
-Install: `./install.sh --service`, then log out and back in once.
+- A Wi-Fi card that supports AP and client mode at the same time. Once installed, check with `hotspot-cli probe`.
+- A Rust toolchain, to build.
+- System packages:
+
+```bash
+sudo dnf install hostapd dnsmasq iw iproute iproute-tc nftables iptables-nft firewalld \
+  NetworkManager procps-ng polkit libnotify wl-clipboard
+```
+
+## Install
+
+```bash
+./install.sh              # the app asks for the admin password to start the hotspot
+./install.sh --service    # background service: no password, survives quitting the app
+./install.sh --uninstall
+```
+
+After `--service`, log out and back in once so your account joins the `hotspot` group.
+Reinstalling restarts the service, which stops a running hotspot.
+
+## Profiles
+
+- **Standard**: password-protected network.
+- **Portal**: open network with a captive portal that asks for a name, a phone number and a coupon code.
+  Starting one from the app requires the background service.
+
+A profile's type is fixed when it is created. Profiles are stored in `~/.config/hotspot/profiles.toml`,
+passwords included, in plain text.
+
+Portal coupons and sessions are stored in `/var/lib/hotspot/portal`. Names and phone numbers are erased
+30 days after a session ends.
+
+## Command line
+
+```bash
+hotspot-cli probe                                        # upstream Wi-Fi and card support
+hotspot-cli add home --ssid MyHotspot --passphrase 'a long password'
+hotspot-cli list
+sudo hotspot-cli start --profile home
+sudo hotspot-cli stop
+```
+
+`add` creates standard profiles only; create portal profiles in the app.
+
+While `start` runs, it accepts these commands:
+
+| Command | Effect |
+|---|---|
+| `cut [mac]`, `restore [mac]` | Cut or restore internet, for one device or everyone |
+| `block <mac>`, `unblock <mac>` | Refuse a device on the network, or accept it again |
+| `allow <mac> <minutes\|off>` | Give a device access for a limited time |
+| `limit <mac> <mbps\|off>` | Limit a device's speed |
+| `stop` or Enter | Stop the hotspot |
+
+## When the upstream Wi-Fi changes
+
+The hotspot has to use the same channel as the upstream Wi-Fi.
+
+- **Channel change**: once confirmed for about 6 seconds, the hotspot restarts on the new channel and
+  devices are disconnected. After 3 restarts within a minute, the next change stops it with an error.
+- **Connection lost**: the hotspot stops after about 20 seconds without upstream. Shorter drops are ignored.
+
+## Development
+
+```bash
+cargo test --workspace
+```
