@@ -1,5 +1,6 @@
 mod daemon;
 
+use std::ffi::OsString;
 use std::io::{BufRead, IsTerminal};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -68,7 +69,7 @@ fn main() -> anyhow::Result<()> {
     let path = cli.profiles.as_deref();
 
     if let (Some(user), Cmd::Add { .. } | Cmd::List | Cmd::ProfileJson { .. } | Cmd::SetBlocked { .. }) = (caller(), &cli.cmd) {
-        let status = as_user(&user, path, &[]).args(std::env::args_os().skip(1)).status()?;
+        let status = same_command_as(&user, std::env::args_os().skip(1)).status()?;
         std::process::exit(status.code().unwrap_or(1));
     }
 
@@ -226,6 +227,13 @@ fn as_user(user: &str, path: Option<&Path>, args: &[&str]) -> Process {
     c
 }
 
+/// `args` already hold --profiles if it was given: clap refuses it twice.
+fn same_command_as(user: &str, args: impl Iterator<Item = OsString>) -> Process {
+    let mut c = as_user(user, None, &[]);
+    c.args(args);
+    c
+}
+
 fn load_profile(key: &str, path: Option<&Path>) -> anyhow::Result<HotspotProfile> {
     let Some(user) = caller() else { return Ok(ProfileStore::get(key, path)?) };
     let out = as_user(&user, path, &["profile-json", key]).output().context(RUNUSER)?;
@@ -284,6 +292,15 @@ mod tests {
         let add = ["hotspot-cli", "add", "home", "--ssid", "MyHotspot"];
         assert!(Cli::try_parse_from(add).is_ok());
         assert!(Cli::try_parse_from(add.into_iter().chain(["--passphrase", "a long password"])).is_err());
+    }
+
+    #[test]
+    fn profiles_option_is_forwarded_once() {
+        let args = ["--profiles", "x.toml", "list"];
+        let forwarded = same_command_as("asha", args.iter().map(OsString::from));
+        let forwarded: Vec<_> = forwarded.get_args().skip_while(|a| *a != "--").skip(1).collect();
+        assert_eq!(forwarded[1..], args);
+        assert!(Cli::try_parse_from(forwarded).is_ok());
     }
 
     #[test]
