@@ -39,7 +39,8 @@ started outside the service. When systemd stops it, it turns the hotspot off cle
 
 - **Standard**: password-protected network.
 - **Portal**: open network with a captive portal that asks for a name, a phone number and a coupon code.
-  Starting one from the app requires the background service.
+  Starting one from the app requires the background service. Up to 253 devices can have an address at the same time
+  (91 on a standard network), and an unused address is free again after 1 hour (12 hours).
 
 A profile's type is fixed when it is created. Profiles are stored in `~/.config/hotspot/profiles.toml`,
 passwords included, in plain text.

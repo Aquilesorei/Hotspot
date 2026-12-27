@@ -15,7 +15,7 @@ use crate::models::{normalize_mac, DnsmasqArgs, PhyCaps, UplinkInfo, WifiAdapter
 use crate::parse;
 use crate::portal_http::{PageInfo, PortalRequest, PortalServer};
 use crate::constants::{PORTAL_HOSTNAME, 
-    bin, AP_IFACE, ARP_TABLE, CUT_IFACES_SET, CUT_MACS_SET, PORTAL_ALLOWED_SET, PORTAL_CHAIN, USAGE_DOWN_SET, USAGE_UP_SET, DHCP_LEASE, FWD_CHAIN, INPUT_CHAIN, IP_FORWARD, KILL_POLL, KILL_TIMEOUT, NAT_TABLE,
+    bin, AP_IFACE, ARP_TABLE, CUT_IFACES_SET, CUT_MACS_SET, PORTAL_ALLOWED_SET, PORTAL_CHAIN, USAGE_DOWN_SET, USAGE_UP_SET, FWD_CHAIN, INPUT_CHAIN, IP_FORWARD, KILL_POLL, KILL_TIMEOUT, NAT_TABLE,
     DNSMASQ_USER, NM_ACTIVATED, NM_UNMANAGED_CONF_PATH,
 };
 use crate::runner::{command, run, run_ok, run_unit, run_with_input, succeeds};
@@ -154,7 +154,7 @@ fn dnsmasq_args(a: &DnsmasqArgs) -> Vec<String> {
         format!("--interface={}", a.iface),
         "--bind-interfaces".into(),
         "--except-interface=lo".into(),
-        format!("--dhcp-range={},{},{DHCP_LEASE}", a.range_start, a.range_end),
+        format!("--dhcp-range={},{},{}", a.range_start, a.range_end, a.lease),
         format!("--dhcp-leasefile={}", a.leasefile.display()),
         "--no-resolv".into(),
         "--log-dhcp".into(),

@@ -46,6 +46,10 @@ pub(crate) const DEFAULT_DNS: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
 pub(crate) const DHCP_FIRST: u32 = 10;
 pub(crate) const DHCP_LAST: u32 = 100;
 pub(crate) const DHCP_LEASE: &str = "12h";
+/// Open networks see many passing devices: nearly the whole /24, and addresses that come back quickly.
+pub(crate) const PORTAL_DHCP_FIRST: u32 = 2;
+pub(crate) const PORTAL_DHCP_LAST: u32 = 254;
+pub(crate) const PORTAL_DHCP_LEASE: &str = "1h";
 pub(crate) const BAND_5GHZ_MIN_MHZ: u32 = 3000;
 
 // hostapd events (stdout)
