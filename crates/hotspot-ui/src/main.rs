@@ -1019,17 +1019,22 @@ fn show_users(app: &MainWindow) {
     state.set_users(model(rows));
 }
 
+/// Quoted, since guests type these values. A spreadsheet would run a cell starting with one of
+/// these characters as a formula: the apostrophe makes it plain text.
+fn csv_field(value: &str) -> String {
+    let guard = if value.starts_with(['=', '+', '-', '@', '\t', '\r']) { "'" } else { "" };
+    format!("\"{guard}{}\"", value.replace('"', "\"\""))
+}
+
 fn export_users(app: &MainWindow) {
     let state = app.global::<AppState>();
     let profile = state.get_current().name.to_string();
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return };
     let dir = [home.join("Downloads"), home].into_iter().find(|d| d.is_dir()).expect("home exists");
     let file = dir.join(format!("hotspot-users-{}.csv", profile.replace(['/', '\\'], "_")));
-    // quoted: names are typed by guests and may contain commas or quotes
-    let field = |v: &str| format!("\"{}\"", v.replace('"', "\"\""));
     let mut csv = String::from("first_name,last_name,phone,coupon,mac,ip,state,first_sign_in,last_seen,remaining_min\n");
     for s in ui(|u| u.users.clone()) {
-        let text = |key: &str| field(s[key].as_str().unwrap_or_default());
+        let text = |key: &str| csv_field(s[key].as_str().unwrap_or_default());
         csv.push_str(&format!(
             "{},{},{},{},{},{},{},{},{},{}\n",
             text("first_name"),
@@ -1039,8 +1044,8 @@ fn export_users(app: &MainWindow) {
             text("mac"),
             text("ip"),
             text("state"),
-            field(&when(s["started"].as_u64())),
-            field(&when(s["last_seen"].as_u64())),
+            csv_field(&when(s["started"].as_u64())),
+            csv_field(&when(s["last_seen"].as_u64())),
             s["remaining_secs"].as_u64().unwrap_or(0) / 60,
         ));
     }
@@ -1592,6 +1597,16 @@ fn main() -> Result<(), slint::PlatformError> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn csv_cells_never_become_formulas() {
+        assert_eq!(super::csv_field("Rao, \"Asha\""), r#""Rao, ""Asha""""#);
+        assert_eq!(super::csv_field("=HYPERLINK(\"http://x\")"), r#""'=HYPERLINK(""http://x"")""#);
+        assert_eq!(super::csv_field("+919876543210"), r#""'+919876543210""#);
+        for start in ["-1", "@x", "\t=1", "\r=1"] {
+            assert!(super::csv_field(start).starts_with("\"'"), "{start:?}");
+        }
+    }
+
     #[test]
     fn durations_round_trip() {
         let all = hotspot_core::PortalSettings::default().durations_min;

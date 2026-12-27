@@ -58,7 +58,8 @@ their coupon still has time. They can then sign in again with the same coupon.
 The erasing is done by the background service, when it starts and every hour, for all portal profiles. While the
 service or the computer is off, nothing is erased.
 
-CSV files exported from the app are never erased: delete them yourself.
+CSV files exported from the app are never erased: delete them yourself. Values starting with `=`, `+`, `-` or `@` get
+a leading apostrophe (`'+919876543210`), so that a spreadsheet shows them as text instead of running a formula.
 
 ## What devices can reach
 
