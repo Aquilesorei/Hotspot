@@ -5,6 +5,8 @@
 A portal profile is an open network. Guests enter a name, a phone number and a coupon code to get internet.
 Create it in the app; starting it from there requires the [background service](install.md#with-the-service).
 
+<img src="portal.png" alt="The portal page on a phone: first name, last name, phone number and coupon code" width="300">
+
 Read [what the portal can't prevent](security.md#what-the-portal-cant-prevent) before using it.
 
 ## Removing a guest
