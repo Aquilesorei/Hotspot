@@ -46,4 +46,12 @@ if [[ "${1:-}" == "--service" ]]; then
   sudo systemctl enable --now hotspot.service
   echo "service enabled. Log out and back in once so your account joins the 'hotspot' group."
 fi
-echo "installed: run 'hotspot-ui' or open Hotspot from the applications menu"
+# an open app, even hidden in the tray, still runs the old version: opening it again would only show that one
+if pkill -u "$UID" -x hotspot-ui; then
+  timeout 10 bash -c 'while pgrep -u "$UID" -x hotspot-ui >/dev/null; do sleep 0.2; done' ||
+    { echo "the old app doesn't close: quit it, then run 'hotspot-ui'" >&2; exit 1; }
+  setsid "$PREFIX/bin/hotspot-ui" </dev/null >/dev/null 2>&1 &
+  echo "installed: the app was restarted with the new version"
+else
+  echo "installed: run 'hotspot-ui' or open Hotspot from the applications menu"
+fi

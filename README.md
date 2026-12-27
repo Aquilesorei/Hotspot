@@ -51,8 +51,8 @@ Without the service, closing the app stops the hotspot, unless your desktop has 
 there, and quitting it from the tray stops the hotspot.
 
 After `--service`, log out and back in once so your account joins the `hotspot` group.
-Reinstalling restarts the service, which stops a running hotspot. To update an existing service, run
-`./install.sh --service` again: without the option, the service file is not updated.
+Reinstalling restarts the service and the app if they are running, which stops a running hotspot. To update an
+existing service, run `./install.sh --service` again: without the option, the service file is not updated.
 
 When the service starts, it first cleans up what a crash may have left behind. This also stops a hotspot
 started outside the service. When systemd stops it, it turns the hotspot off cleanly.
