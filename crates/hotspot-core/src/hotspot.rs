@@ -117,6 +117,8 @@ pub struct Hotspot<B: NetworkBackend> {
     portal_dir: PathBuf,
     restarts: Vec<Instant>,
     uplink_misses: u32,
+    /// Frequency where the card refused to run the AP: no retry until the uplink leaves it.
+    refused_freq: Option<u32>,
     /// Tracks how many consecutive ticks reported a different uplink frequency;
     /// the restart is deferred until FREQ_CHANGE_TICKS confirms it is real.
     freq_change: Option<(u32, u32, u32)>, // (channel, freq_mhz, tick_count)
@@ -150,6 +152,7 @@ impl<B: NetworkBackend> Hotspot<B> {
             portal_dir: portal_store::default_dir(),
             restarts: Vec::new(),
             uplink_misses: 0,
+            refused_freq: None,
             freq_change: None,
         }
     }
@@ -237,6 +240,10 @@ impl<B: NetworkBackend> Hotspot<B> {
                 return Err(HotspotError::HostapdTimeout);
             }
             let mut log = tail(&self.hostapd_log);
+            if refuses_channel(&log) {
+                eprintln!("{log}");
+                return Err(HotspotError::ChannelNotAllowedForAp { channel: up.channel, freq_mhz: up.freq_mhz });
+            }
             if restricted {
                 log.push_str("\n(restricted channel: the failure may be caused by regulatory rules)");
             }
@@ -766,6 +773,10 @@ impl<B: NetworkBackend> Hotspot<B> {
                     let p = self.profile.clone().expect("profile is known while Running");
                     match self.start(&p) {
                         Err(HotspotError::UplinkNotConnected(iface)) => return Ok(Some(self.wait_for_uplink(iface))),
+                        Err(HotspotError::ChannelNotAllowedForAp { channel, freq_mhz }) => {
+                            let ssid = self.uplink.as_ref().and_then(|up| up.ssid.clone());
+                            return Ok(Some(self.wait_for_another_channel(iface, ssid, channel, freq_mhz)));
+                        }
                         started => started?,
                     };
                     return Ok(Some(Event::Restarted { channel: confirmed_channel, freq_mhz: confirmed_freq }));
@@ -830,8 +841,15 @@ impl<B: NetworkBackend> Hotspot<B> {
         self.teardown();
         self.run = Some(RunState { uplink_iface: iface.clone(), ..Default::default() });
         self.state = HotspotState::WaitingUplink;
+        self.refused_freq = None;
         warn(self.save());
         Event::UplinkLost { iface }
+    }
+
+    fn wait_for_another_channel(&mut self, iface: String, ssid: Option<String>, channel: u32, freq_mhz: u32) -> Event {
+        self.wait_for_uplink(iface);
+        self.refused_freq = Some(freq_mhz);
+        Event::UplinkChannelRefused { ssid, channel, freq_mhz }
     }
 
     fn restart_if_uplink_is_back(&mut self) -> Result<Option<Event>> {
@@ -843,11 +861,17 @@ impl<B: NetworkBackend> Hotspot<B> {
         let Ok(up) = self.backend.detect_wifi_iface().and_then(|iface| self.backend.uplink_info(&iface)) else {
             return Ok(None);
         };
+        if self.refused_freq == Some(up.freq_mhz) {
+            return Ok(None);
+        }
         let p = self.profile.clone().expect("profile is known while waiting");
         self.teardown();
         let Err(e) = self.start(&p) else {
             return Ok(Some(Event::UplinkRestored { ssid: up.ssid, channel: up.channel, freq_mhz: up.freq_mhz }));
         };
+        if let HotspotError::ChannelNotAllowedForAp { channel, freq_mhz } = e {
+            return Ok(Some(self.wait_for_another_channel(up.iface, up.ssid, channel, freq_mhz)));
+        }
         let now = Instant::now();
         self.restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
         self.restarts.push(now);
@@ -1022,6 +1046,10 @@ impl<B: NetworkBackend> Drop for Hotspot<B> {
     fn drop(&mut self) {
         self.teardown();
     }
+}
+
+fn refuses_channel(hostapd_log: &str) -> bool {
+    ["not allowed for AP mode", "Hardware does not support configured channel"].iter().any(|m| hostapd_log.contains(m))
 }
 
 fn overlap(a: &Ipv4Net, b: &Ipv4Net) -> bool {
@@ -1353,6 +1381,9 @@ mod tests {
         }
         fn spawn_hostapd(&self, _: &Path) -> Result<Child> {
             self.hit("spawn_hostapd")?;
+            if self.freq.get() == 5280 {
+                return Mock::sh("echo 'Frequency 5280 (primary) not allowed for AP mode, flags: 0x4197b NO-IR RADAR'; exit 1");
+            }
             if self.fail.get() == Some("hostapd dies") {
                 return Mock::sh("echo 'nl80211: Beacon set failed: -2'; exit 1");
             }
@@ -1659,16 +1690,52 @@ mod tests {
     }
 
     #[test]
+    fn waits_for_another_channel_when_the_card_refuses_this_one() {
+        let mac = "00:00:5e:00:53:02";
+        let mut h = hotspot(Mock::new());
+        h.start(&profile()).unwrap();
+        h.set_speed_limit(mac, Some(5)).unwrap();
+        let attempts = |h: &Hotspot<Mock>| h.backend().calls.borrow().iter().filter(|c| *c == "adapter_caps").count();
+
+        lose_uplink(&mut h);
+        h.backend().freq.set(5280); // refused by hostapd
+        assert!(matches!(h.tick().unwrap(), Some(Event::UplinkChannelRefused { channel: 56, .. })));
+        let tried = attempts(&h);
+        for _ in 0..MAX_RESTARTS * 2 {
+            assert_eq!(h.tick().unwrap(), None);
+        }
+        assert_eq!(attempts(&h), tried);
+        assert_eq!(h.status().state, HotspotState::WaitingUplink);
+        assert_eq!(*h.backend().w.borrow(), World::default());
+
+        h.backend().freq.set(2427);
+        assert!(matches!(h.tick().unwrap(), Some(Event::UplinkRestored { channel: 4, .. })));
+        h.tick().unwrap();
+        assert_eq!(h.backend().w.borrow().tc, [(mac.to_string(), 5)]);
+
+        // the same when the uplink moves while the hotspot runs
+        h.backend().freq.set(5885); // disabled
+        for _ in 1..FREQ_CHANGE_TICKS {
+            h.tick().unwrap();
+        }
+        assert!(matches!(h.tick().unwrap(), Some(Event::UplinkChannelRefused { channel: 177, .. })));
+        assert_eq!(h.status().state, HotspotState::WaitingUplink);
+        h.stop().unwrap();
+        assert!(clean(&h));
+    }
+
+    #[test]
     fn gives_up_when_the_restart_keeps_failing() {
         let mut h = hotspot(Mock::new());
         h.start(&profile()).unwrap();
         lose_uplink(&mut h);
-        h.backend().freq.set(5885); // disabled channel
+        h.backend().fail.set(Some("create_ap_iface"));
+        h.backend().freq.set(2427);
         for _ in 1..MAX_RESTARTS {
             assert_eq!(h.tick().unwrap(), None);
             assert_eq!(h.status().state, HotspotState::WaitingUplink);
         }
-        assert!(matches!(h.tick(), Err(HotspotError::ChannelNotAllowedForAp { .. })));
+        assert!(h.tick().is_err());
         assert_eq!(h.status().state, HotspotState::Failed);
         assert!(clean(&h));
     }

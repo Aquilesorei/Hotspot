@@ -59,6 +59,9 @@ pub enum Event {
     /// The hotspot is down and waits for the uplink.
     UplinkLost { iface: String },
     UplinkRestored { ssid: Option<String>, channel: u32, freq_mhz: u32 },
+    /// The uplink is there, but on a channel where the card can't run an AP: the hotspot waits for
+    /// another channel.
+    UplinkChannelRefused { ssid: Option<String>, channel: u32, freq_mhz: u32 },
     WrongPassword { mac: String },
     Clients { clients: Vec<Client> },
     InternetCutAll { cut: bool },
@@ -83,6 +86,12 @@ impl fmt::Display for Event {
             Event::UplinkRestored { ssid, channel, freq_mhz } => write!(
                 f,
                 "uplink back ({}) on channel {channel} ({freq_mhz} MHz): hotspot restarted",
+                ssid.as_deref().unwrap_or("?")
+            ),
+            Event::UplinkChannelRefused { ssid, channel, freq_mhz } => write!(
+                f,
+                "uplink ({}) is on channel {channel} ({freq_mhz} MHz), where this card is not allowed to run a hotspot: \
+                 paused until the uplink changes channel",
                 ssid.as_deref().unwrap_or("?")
             ),
             Event::WrongPassword { mac } => {

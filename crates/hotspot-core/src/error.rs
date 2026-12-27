@@ -38,7 +38,7 @@ pub enum HotspotError {
     #[error("interface {0} is not connected to a network")]
     UplinkNotConnected(String),
 
-    #[error("channel {channel} ({freq_mhz} MHz) is disabled in this region")]
+    #[error("this Wi-Fi card is not allowed to run a hotspot on channel {channel} ({freq_mhz} MHz)")]
     ChannelNotAllowedForAp { channel: u32, freq_mhz: u32 },
 
     #[error(

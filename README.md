@@ -126,6 +126,10 @@ The hotspot has to use the same channel as the upstream Wi-Fi.
   turns off and waits. It turns back on when Wi-Fi is back, on any channel, with the same cuts, limits,
   blocked devices and portal sessions. Stop the hotspot to cancel the wait. If it can't turn back on after
   3 tries within a minute, it stops with an error.
+- **Channel not allowed**: the card can't run a hotspot on some 5 GHz channels, such as radar channels (52 to 144).
+  The hotspot then waits until the upstream Wi-Fi uses another channel. If that Wi-Fi also has a 2.4 GHz network, stay
+  on it with `nmcli connection modify <name> 802-11-wireless.band bg`, then `nmcli connection up <name>`. Undo with
+  `802-11-wireless.band ""`.
 
 ## Development
 
