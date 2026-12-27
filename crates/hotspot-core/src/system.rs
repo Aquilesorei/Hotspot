@@ -73,10 +73,39 @@ impl NetworkBackend for SystemBackend {
         let info = parse::iw_info(&run_ok(bin::IW, &["dev", iface, "info"])?.stdout);
         let not_connected = || HotspotError::UplinkNotConnected(iface.into());
         let (channel, freq_mhz, width_mhz) = info.channel.ok_or_else(not_connected)?;
-        let (ssid, bssid) = parse::iw_link(&run_ok(bin::IW, &["dev", iface, "link"])?.stdout).ok_or_else(not_connected)?;
+
+        let link_out = run_ok(bin::IW, &["dev", iface, "link"])?.stdout;
+        let (ssid, bssid) = match parse::iw_link(&link_out) {
+            Some(pair) => pair,
+            None => {
+                // iw says "Not connected." – cross-check with NetworkManager before trusting it.
+                // During AP+STA background scans the managed iface briefly goes off-channel and
+                // iw transiently reports "Not connected." even though NM still holds the session.
+                let nm_out = run_ok(
+                    bin::NMCLI,
+                    &["-t", "-f", "GENERAL.STATE,GENERAL.CONNECTION", "device", "show", iface],
+                )
+                .map(|o| o.stdout)
+                .unwrap_or_default();
+                match parse::nm_device_info(&nm_out) {
+                    Some((100, conn)) => {
+                        // NM says activated: iw glitch; keep the hotspot alive using the NM name.
+                        eprintln!(
+                            "warning: iw says {iface} not connected but nmcli state=100 ({conn:?}); \
+                             treating as transient scan blip"
+                        );
+                        (Some(conn), None)
+                    }
+                    _ => return Err(not_connected()),
+                }
+            }
+        };
+
         Ok(UplinkInfo {
             iface: iface.into(),
-            wifi_adapter: info.adapter.ok_or_else(|| HotspotError::command(format!("iw dev {iface} info"), "missing `wiphy N` line"))?,
+            wifi_adapter: info.adapter.ok_or_else(|| {
+                HotspotError::command(format!("iw dev {iface} info"), "missing `wiphy N` line")
+            })?,
             channel,
             freq_mhz,
             width_mhz,

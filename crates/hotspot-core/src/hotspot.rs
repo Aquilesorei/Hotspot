@@ -19,10 +19,10 @@ use crate::network_backend::NetworkBackend;
 use crate::constants::{
     bin, AP_ENABLED, AP_IFACE as AP, AP_STA_CONNECTED, AP_STA_DISCONNECTED, AP_STA_PSK_MISMATCH, DHCPACK,
     DNSMASQ_LEASES, DNSMASQ_STARTUP, DOCKER_USER, FIREWALLD_ZONE as ZONE, GUEST_MINUTES, HOSTAPD_CONF, HOSTAPD_CTRL, SPEED_LIMIT_MBPS,
-    HOSTAPD_TIMEOUT, LOG_LINES, MAX_RESTARTS, PORTAL_LOCKOUT, PORTAL_MAX_FAILURES, PORTAL_PORT, PORTAL_SAVE_EVERY, USAGE_REPORT_EVERY, NAT_TABLE, RESTART_WINDOW, RUNTIME_DIR, STATE_FILE, TICK,
+    HOSTAPD_TIMEOUT, LOG_LINES, MAX_RESTARTS, PORTAL_LOCKOUT, PORTAL_MAX_FAILURES, PORTAL_PORT, PORTAL_SAVE_EVERY, USAGE_REPORT_EVERY, NAT_TABLE, RESTART_WINDOW, RUNTIME_DIR, STATE_FILE, TICK, UPLINK_LOSS_TICKS, FREQ_CHANGE_TICKS,
 };
 use crate::portal_http::{PageInfo, PortalRequest, PortalServer};
-use crate::portal_store::{self, PortalAction, PortalStore, SignIn};
+use crate::portal_store::{self, PortalAction, PortalStore, RegistrationInfo};
 use crate::system::SystemBackend;
 use crate::error::{HotspotError, Result};
 use crate::forward::{docker_install, docker_installed, docker_present, docker_remove};
@@ -114,6 +114,10 @@ pub struct Hotspot<B: NetworkBackend> {
     /// Where portal coupons and sessions are kept (root-owned).
     portal_dir: PathBuf,
     restarts: Vec<Instant>,
+    uplink_misses: u32,
+    /// Tracks how many consecutive ticks reported a different uplink frequency;
+    /// the restart is deferred until FREQ_CHANGE_TICKS confirms it is real.
+    freq_change: Option<(u32, u32, u32)>, // (channel, freq_mhz, tick_count)
 }
 
 impl<B: NetworkBackend> Hotspot<B> {
@@ -142,6 +146,8 @@ impl<B: NetworkBackend> Hotspot<B> {
             portal: None,
             portal_dir: portal_store::default_dir(),
             restarts: Vec::new(),
+            uplink_misses: 0,
+            freq_change: None,
         }
     }
 
@@ -515,7 +521,7 @@ impl<B: NetworkBackend> Hotspot<B> {
     }
 
     /// Checks one sign-in; wrong codes count towards a lockout for that device.
-    fn portal_sign_in(&mut self, mac: &str, ip: &str, form: &SignIn, events: &mut Vec<Event>) -> std::result::Result<u64, String> {
+    fn portal_sign_in(&mut self, mac: &str, ip: &str, form: &RegistrationInfo, events: &mut Vec<Event>) -> std::result::Result<u64, String> {
         let rt = self.portal.as_mut().ok_or("The portal is not running.")?;
         if let Some((count, since)) = rt.failures.get(mac) {
             if since.elapsed() >= PORTAL_LOCKOUT {
@@ -699,27 +705,52 @@ impl<B: NetworkBackend> Hotspot<B> {
 
         let (iface, freq) = self.run.as_ref().map(|r| (r.uplink_iface.clone(), r.freq_mhz)).unwrap();
         match self.backend.uplink_info(&iface) {
-            Err(_) => {
-                self.stop()?;
-                return Ok(Some(Event::UplinkLost { iface }));
+            Err(e) => {
+                self.uplink_misses += 1;
+                if self.uplink_misses >= UPLINK_LOSS_TICKS {
+                    self.stop()?;
+                    return Ok(Some(Event::UplinkLost { iface }));
+                }
+                eprintln!("warning: uplink check failed ({}/{UPLINK_LOSS_TICKS}): {e}", self.uplink_misses);
             }
             Ok(up) if up.freq_mhz != freq => {
-                let now = Instant::now();
-                self.restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
-                self.teardown();
-                if self.restarts.len() >= MAX_RESTARTS {
-                    self.state = HotspotState::Failed;
-                    return Err(HotspotError::command(
-                        "automatic restart",
-                        format!("more than {MAX_RESTARTS} restarts in {}s, giving up", RESTART_WINDOW.as_secs()),
-                    ));
+                self.uplink_misses = 0;
+                // Debounce: require FREQ_CHANGE_TICKS consecutive readings of the new
+                // frequency before tearing down and restarting. A single transient
+                // reading (e.g. mid-scan) must not trigger an unnecessary restart.
+                let count = match self.freq_change {
+                    Some((_, f, n)) if f == up.freq_mhz => n + 1,
+                    _ => 1,
+                };
+                self.freq_change = Some((up.channel, up.freq_mhz, count));
+                if count < FREQ_CHANGE_TICKS {
+                    eprintln!(
+                        "warning: uplink freq changed to {} MHz ({count}/{FREQ_CHANGE_TICKS}); waiting to confirm",
+                        up.freq_mhz
+                    );
+                } else {
+                    let (confirmed_channel, confirmed_freq, _) = self.freq_change.take().unwrap();
+                    let now = Instant::now();
+                    self.restarts.retain(|t| now.duration_since(*t) < RESTART_WINDOW);
+                    self.teardown();
+                    if self.restarts.len() >= MAX_RESTARTS {
+                        self.state = HotspotState::Failed;
+                        return Err(HotspotError::command(
+                            "automatic restart",
+                            format!("more than {MAX_RESTARTS} restarts in {}s, giving up", RESTART_WINDOW.as_secs()),
+                        ));
+                    }
+                    self.restarts.push(now);
+                    let p = self.profile.clone().expect("profile is known while Running");
+                    self.start(&p)?;
+                    return Ok(Some(Event::Restarted { channel: confirmed_channel, freq_mhz: confirmed_freq }));
                 }
-                self.restarts.push(now);
-                let p = self.profile.clone().expect("profile is known while Running");
-                self.start(&p)?;
-                return Ok(Some(Event::Restarted { channel: up.channel, freq_mhz: up.freq_mhz }));
             }
-            Ok(up) => self.uplink = Some(up),
+            Ok(up) => {
+                self.uplink_misses = 0;
+                self.freq_change = None;
+                self.uplink = Some(up);
+            }
         }
 
         let b = &self.backend;
@@ -893,6 +924,8 @@ impl<B: NetworkBackend> Hotspot<B> {
         live.events.clear();
         drop(live);
         self.uplink = None;
+        self.uplink_misses = 0;
+        self.freq_change = None;
         self.forwarding = Forwarding::Ok;
         self.state = HotspotState::Stopped;
     }
@@ -1417,12 +1450,47 @@ mod tests {
     fn tick_restarts_on_channel_change_and_stops_on_uplink_loss() {
         let mut h = hotspot(Mock::new());
         h.start(&profile()).unwrap();
+
+        // --- Freq-change debounce: fewer than FREQ_CHANGE_TICKS ticks must NOT restart ---
         h.backend().freq.set(5180);
+        for _ in 1..FREQ_CHANGE_TICKS {
+            assert_eq!(h.tick().unwrap(), None, "freq change should not trigger before FREQ_CHANGE_TICKS");
+            assert_eq!(h.status().state, HotspotState::Running);
+        }
+
+        // If the freq goes back to the original before FREQ_CHANGE_TICKS, no restart.
+        h.backend().freq.set(2427); // restore original
+        assert_eq!(h.tick().unwrap(), None);
+        assert_eq!(h.status().state, HotspotState::Running);
+
+        // --- Freq-change debounce: FREQ_CHANGE_TICKS consecutive ticks DOES restart ---
+        h.backend().freq.set(5180);
+        for _ in 1..FREQ_CHANGE_TICKS {
+            assert_eq!(h.tick().unwrap(), None);
+            assert_eq!(h.status().state, HotspotState::Running);
+        }
+        // On the FREQ_CHANGE_TICKS-th tick the restart fires.
         assert!(h.tick().unwrap().unwrap().to_string().contains("channel 36"));
         assert_eq!(h.status().ap_channel, Some(36));
         assert_eq!(h.status().state, HotspotState::Running);
 
+        // --- Uplink-loss debounce: fewer than UPLINK_LOSS_TICKS failures must not stop ---
+        h.backend().freq.set(0); // causes uplink_info to fail
+        for _ in 1..UPLINK_LOSS_TICKS {
+            assert_eq!(h.tick().unwrap(), None);
+            assert_eq!(h.status().state, HotspotState::Running);
+        }
+        // Recovery before the threshold resets the counter.
+        h.backend().freq.set(5180);
+        assert_eq!(h.tick().unwrap(), None);
+        assert_eq!(h.status().state, HotspotState::Running);
+
+        // --- Sustained uplink loss for UPLINK_LOSS_TICKS does stop the hotspot ---
         h.backend().freq.set(0);
+        for _ in 1..UPLINK_LOSS_TICKS {
+            assert_eq!(h.tick().unwrap(), None);
+            assert_eq!(h.status().state, HotspotState::Running);
+        }
         assert!(h.tick().unwrap().unwrap().to_string().contains("lost"));
         assert!(clean(&h));
     }
@@ -1586,14 +1654,22 @@ mod tests {
         h.set_speed_limit(mac, Some(5)).unwrap();
 
         h.backend().freq.set(5180); // upstream changes channel: ap0 and its qdiscs are recreated
+        // Drive FREQ_CHANGE_TICKS − 1 debounce ticks (no restart yet).
+        for _ in 1..FREQ_CHANGE_TICKS {
+            h.tick().unwrap();
+            assert!(!h.backend().w.borrow().tc.is_empty(), "tc qdiscs should still exist during debounce");
+        }
+        // The FREQ_CHANGE_TICKS-th tick fires the restart; qdiscs are cleared.
         h.tick().unwrap();
         assert!(h.backend().w.borrow().tc.is_empty());
+        // After the lease re-appears the speed limit is reinstalled.
+        h.live.lock().unwrap().leases.insert(mac.into(), ("192.168.12.100".into(), None));
         h.tick().unwrap();
         assert_eq!(h.backend().w.borrow().tc, [("192.168.12.100".to_string(), 5)]);
     }
 
-    fn sign_in(code: &str) -> SignIn {
-        SignIn {
+    fn sign_in(code: &str) -> RegistrationInfo {
+        RegistrationInfo {
             first_name: "Asha".into(),
             last_name: "Rao".into(),
             country_code: "+91".into(),

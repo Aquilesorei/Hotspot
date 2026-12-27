@@ -84,20 +84,20 @@ impl Coupon {
 pub struct Session {
     pub coupon: String,
     pub mac: String,
-    /// Personal data: cleared `PORTAL_PURGE_AFTER_SECS` after the session ends.
+
     pub first_name: Option<String>,
     pub last_name: Option<String>,
     /// E.164: `+919876543210`.
     pub phone: Option<String>,
     pub started: u64,
     pub ended: Option<u64>,
-    /// Ended because the coupon ran out (extending the coupon reopens it), not by hand.
+
     #[serde(default)]
     pub expired: bool,
-    /// Ended by the admin: this device can't sign in again with this coupon.
+
     #[serde(default)]
     pub kicked: bool,
-    /// Personal data too: purged with the session.
+
     #[serde(default)]
     pub ip: Option<String>,
     #[serde(default)]
@@ -106,7 +106,6 @@ pub struct Session {
     pub history: Vec<Visit>,
 }
 
-/// The device joined (`connected`) or left the network at `at`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Visit {
     pub at: u64,
@@ -140,17 +139,17 @@ impl Session {
 #[serde(rename_all = "snake_case")]
 pub enum SessionState {
     Active,
-    /// The coupon ran out.
+
     Expired,
-    /// Signed out by the admin.
+
     SignedOut,
-    /// Moved to another coupon, or the coupon was revoked.
+
     Ended,
 }
 
 /// What the portal page shows a signed-in device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Access {
+pub struct DeviceTimeInfo {
     pub left_secs: u64,
     pub total_secs: u64,
     pub time_mode: TimeMode,
@@ -158,7 +157,7 @@ pub struct Access {
 
 /// What a device typed in the portal form.
 #[derive(Debug, Clone)]
-pub struct SignIn {
+pub struct RegistrationInfo {
     pub first_name: String,
     pub last_name: String,
     pub country_code: String,
@@ -286,7 +285,7 @@ impl PortalStore {
 
     /// Checks the form and the coupon, then opens a session. A device signing in again with
     /// the same coupon gets its session back.
-    pub fn redeem(&mut self, form: &SignIn, mac: &str, now: u64) -> Result<u64> {
+    pub fn redeem(&mut self, form: &RegistrationInfo, mac: &str, now: u64) -> Result<u64> {
         let mac = normalize_mac(mac)?;
         let first_name = clean_name(&form.first_name, "first name")?;
         let last_name = clean_name(&form.last_name, "last name")?;
@@ -484,11 +483,11 @@ impl PortalStore {
     }
 
     /// The access of a device that is signed in.
-    pub fn access_for(&self, mac: &str, now: u64) -> Option<Access> {
+    pub fn access_for(&self, mac: &str, now: u64) -> Option<DeviceTimeInfo> {
         let mac = normalize_mac(mac).ok()?;
         let session = self.sessions.iter().find(|s| s.mac == mac && s.ended.is_none())?;
         let coupon = self.coupons.iter().find(|c| c.code == session.coupon)?;
-        Some(Access {
+        Some(DeviceTimeInfo {
             left_secs: coupon.remaining_secs(now),
             total_secs: coupon.duration_min * 60,
             time_mode: coupon.time_mode,
@@ -548,8 +547,8 @@ fn clean_phone(country_code: &str, number: &str) -> Result<String> {
 mod tests {
     use super::*;
 
-    fn form(code: &str) -> SignIn {
-        SignIn {
+    fn form(code: &str) -> RegistrationInfo {
+        RegistrationInfo {
             first_name: "Asha".into(),
             last_name: "Rao".into(),
             country_code: "+91".into(),
@@ -609,9 +608,9 @@ mod tests {
         let mut store = PortalStore::default();
         let code = store.create_coupons(1, 10, TimeMode::Real, 1, 0).unwrap().remove(0).code;
         assert!(matches!(store.redeem(&form("NOPE-NOPE"), MAC_A, 0), Err(E::CouponInvalid)));
-        assert!(store.redeem(&SignIn { phone: "12ab".into(), ..form(&code) }, MAC_A, 0).is_err());
-        assert!(store.redeem(&SignIn { first_name: " ".into(), ..form(&code) }, MAC_A, 0).is_err());
-        assert!(store.redeem(&SignIn { country_code: "91".into(), ..form(&code) }, MAC_A, 0).is_err());
+        assert!(store.redeem(&RegistrationInfo { phone: "12ab".into(), ..form(&code) }, MAC_A, 0).is_err());
+        assert!(store.redeem(&RegistrationInfo { first_name: " ".into(), ..form(&code) }, MAC_A, 0).is_err());
+        assert!(store.redeem(&RegistrationInfo { country_code: "91".into(), ..form(&code) }, MAC_A, 0).is_err());
         assert!(store.redeem(&form(&code), "not a mac", 0).is_err());
 
         store.redeem(&form(&code), MAC_A, 0).unwrap();

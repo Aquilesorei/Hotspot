@@ -28,7 +28,7 @@ use crate::error::Result;
 use crate::constants::PORTAL_HOSTNAME;
 use crate::models::COUNTRY_CODES;
 use crate::models::TimeMode;
-use crate::portal_store::{Access, SignIn};
+use crate::portal_store::{DeviceTimeInfo, RegistrationInfo};
 
 const MAX_BODY: usize = 4 * 1024;
 const MAX_CONNECTIONS: usize = 64;
@@ -42,9 +42,9 @@ const ENGINE_TIMEOUT: Duration = Duration::from_secs(10);
 /// for the person at the device.
 pub struct PortalRequest {
     /// `None`: the device only asks how much time it has left.
-    pub form: Option<SignIn>,
+    pub form: Option<RegistrationInfo>,
     pub ip: String,
-    pub reply: oneshot::Sender<std::result::Result<Access, String>>,
+    pub reply: oneshot::Sender<std::result::Result<DeviceTimeInfo, String>>,
 }
 
 #[derive(Clone)]
@@ -158,7 +158,7 @@ async fn serve(listener: std::net::TcpListener, shared: Shared, mut stop: onesho
     }
 }
 
-async fn ask_engine(shared: &Shared, form: Option<SignIn>, peer: SocketAddr) -> std::result::Result<Access, String> {
+async fn ask_engine(shared: &Shared, form: Option<RegistrationInfo>, peer: SocketAddr) -> std::result::Result<DeviceTimeInfo, String> {
     let (reply, answer) = oneshot::channel();
     let request = PortalRequest { form, ip: peer.ip().to_string(), reply };
     match shared.requests.send(request) {
@@ -204,8 +204,8 @@ struct Fields {
 }
 
 impl Fields {
-    fn sign_in(&self) -> SignIn {
-        SignIn {
+    fn sign_in(&self) -> RegistrationInfo {
+        RegistrationInfo {
             first_name: self.first_name.clone(),
             last_name: self.last_name.clone(),
             country_code: self.country_code.clone(),
@@ -321,7 +321,7 @@ fn form_page(page: &PageInfo, f: &Fields, error: Option<&str>) -> String {
     shell(page, &escape(&page.ssid), "", &body)
 }
 
-fn done_page(page: &PageInfo, access: Access, status_url: &str) -> String {
+fn done_page(page: &PageInfo, access: DeviceTimeInfo, status_url: &str) -> String {
     let body = format!(
         "<main class=\"card center\"><div class=\"ok\">✓</div><h1>You're online</h1>\
 <p>You have {left} of internet on {ssid}.</p><a class=\"button\" href=\"/\">See my time left</a></main>\
@@ -342,7 +342,7 @@ fn clock(secs: u64) -> String {
 
 /// Counts down in the browser and reloads every minute: connected-time coupons pause while
 /// the device is away, so only the engine knows the exact figure.
-fn status_page(page: &PageInfo, access: Access, status_url: &str) -> String {
+fn status_page(page: &PageInfo, access: DeviceTimeInfo, status_url: &str) -> String {
     let (left, total) = (access.left_secs, access.total_secs.max(1));
     let offset = 100 - (left.min(total) * 100 / total);
     let connected = access.time_mode == TimeMode::Connected;
@@ -415,11 +415,11 @@ mod tests {
             let req = rx.recv().unwrap();
             let form = req.form.unwrap();
             assert_eq!((form.code.as_str(), form.last_name.as_str()), ("HX7K-29QM", "Rão K"));
-            req.reply.send(Ok(Access { left_secs: 3600, total_secs: 3600, time_mode: TimeMode::Real })).unwrap();
+            req.reply.send(Ok(DeviceTimeInfo { left_secs: 3600, total_secs: 3600, time_mode: TimeMode::Real })).unwrap();
             // signed in: the time left
             let req = rx.recv().unwrap();
             assert!(req.form.is_none());
-            req.reply.send(Ok(Access { left_secs: 3000, total_secs: 3600, time_mode: TimeMode::Connected })).unwrap();
+            req.reply.send(Ok(DeviceTimeInfo { left_secs: 3000, total_secs: 3600, time_mode: TimeMode::Connected })).unwrap();
         });
         let html = http(port, "GET / HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(html.contains("Coupon code") && html.to_lowercase().contains("cache-control: no-store"));
