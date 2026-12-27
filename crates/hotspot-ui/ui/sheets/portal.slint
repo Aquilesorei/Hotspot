@@ -264,14 +264,30 @@ export component UserRowView inherits Rectangle {
                 color: Theme.text-2;
                 font-size: Theme.caption;
             }
-            if root.user.status-kind == 0 && AppState.current.name == AppState.running-profile: HorizontalLayout {
-                alignment: start;
+            if root.user.status-kind == 0 && AppState.current.name == AppState.running-profile: VerticalLayout {
                 padding-top: 6px;
-                Button {
-                    text: "End session";
-                    kind: ButtonKind.secondary;
-                    small: true;
-                    clicked => { AppState.end-session(root.user.mac); }
+                spacing: 6px;
+                HorizontalLayout {
+                    alignment: start;
+                    spacing: 8px;
+                    Button {
+                        text: "Sign out";
+                        kind: ButtonKind.secondary;
+                        small: true;
+                        clicked => { AppState.end-session(root.user.mac, false); }
+                    }
+                    Button {
+                        text: "Sign out, revoke coupon";
+                        kind: ButtonKind.secondary-danger;
+                        small: true;
+                        clicked => { AppState.end-session(root.user.mac, true); }
+                    }
+                }
+                Text {
+                    text: "A signed-out device can use the coupon again by changing its MAC address. Revoking the coupon prevents it, and signs out every device using it.";
+                    color: Theme.text-2;
+                    font-size: Theme.caption;
+                    wrap: word-wrap;
                 }
             }
         }

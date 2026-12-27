@@ -48,6 +48,10 @@ Devices get addresses in `192.168.12.0/24`. If that network is already in use on
 Wi-Fi, Docker or a VPN), the hotspot refuses to start: add `subnet = "192.168.77.0/24"` to the profile in
 `profiles.toml`, or any other private `/24`.
 
+To remove a guest, the app offers two actions. **Sign out** ends their session, but they can use the same coupon again
+by changing their device's MAC address. **Sign out, revoke coupon** prevents that, and signs out every device using
+that coupon.
+
 ### Guests' personal data
 
 Portal coupons and sessions are stored in `/var/lib/hotspot/portal`, in files only root can read. Members of the

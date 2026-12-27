@@ -185,7 +185,8 @@ export global AppState {
     callback create-coupons();
     callback coupon-action(string, string);
     callback export-coupons();
-    callback end-session(string);
+    /// MAC, and whether to revoke its coupon too
+    callback end-session(string, bool);
     callback form-changed();
     callback save-profile();
     callback delete-profile();

@@ -1307,9 +1307,9 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     on!(on_create_coupons, |app| create_coupons(&app));
     on!(on_export_coupons, |app| export_coupons(&app));
-    on!(on_end_session, |app, mac| {
+    on!(on_end_session, |app, mac, revoke| {
         let profile = app.global::<AppState>().get_running_profile();
-        portal_send(&profile, json!({ "action": "end_session", "mac": mac.as_str() }));
+        portal_send(&profile, json!({ "action": "end_session", "mac": mac.as_str(), "revoke_coupon": revoke }));
     });
     on!(on_coupon_action, |app, code, action| {
         let profile = app.global::<AppState>().get_current().name;

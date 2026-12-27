@@ -191,7 +191,12 @@ pub enum PortalAction {
     CreateCoupons { count: u32, duration_min: u64, time_mode: TimeMode, max_devices: u32 },
     Revoke { code: String },
     Extend { code: String, minutes: u64 },
-    EndSession { mac: String },
+    /// A signed-out device can come back by changing its MAC, unless the coupon is revoked too.
+    EndSession {
+        mac: String,
+        #[serde(default)]
+        revoke_coupon: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -396,7 +401,7 @@ impl PortalStore {
             }
             PortalAction::Revoke { code } => self.revoke(&code),
             PortalAction::Extend { code, minutes } => self.extend(&code, minutes, now),
-            PortalAction::EndSession { mac } => self.end_session(&mac, now),
+            PortalAction::EndSession { mac, revoke_coupon } => self.end_session(&mac, revoke_coupon, now),
         }
     }
 
@@ -474,11 +479,14 @@ impl PortalStore {
         Ok(())
     }
 
-    pub fn end_session(&mut self, mac: &str, now: u64) -> Result<()> {
+    pub fn end_session(&mut self, mac: &str, revoke_coupon: bool, now: u64) -> Result<()> {
         let mac = normalize_mac(mac)?;
         for s in self.sessions.iter_mut().filter(|s| s.mac == mac && s.ended.is_none()) {
             s.end(now);
             s.kicked = true;
+            if revoke_coupon {
+                self.coupons.iter_mut().filter(|c| c.code == s.coupon).for_each(|c| c.revoked = true);
+            }
         }
         Ok(())
     }
@@ -639,13 +647,29 @@ mod tests {
         assert_eq!(store.allowed_macs(600).len(), 1);
 
         // signed out by the admin: the same coupon doesn't let this device back in
-        store.end_session(MAC_A, 610).unwrap();
+        store.end_session(MAC_A, false, 610).unwrap();
         assert!(matches!(store.redeem(&form(&code), MAC_A, 620), Err(E::CouponKicked)));
 
         store.revoke(&code).unwrap();
         assert!(store.allowed_macs(600).is_empty());
         assert!(store.extend(&code, 5, 700).is_err());
         assert!(store.create_coupons(1, 0, TimeMode::Real, 1, 0).is_err());
+    }
+
+    #[test]
+    fn signing_out_can_revoke_the_coupon() {
+        let mut store = PortalStore::default();
+        let code = store.create_coupons(1, 60, TimeMode::Real, 1, 0).unwrap().remove(0).code;
+        store.redeem(&form(&code), MAC_A, 0).unwrap();
+        store.end_session(MAC_A, false, 10).unwrap();
+        // the same device with another MAC
+        assert!(store.redeem(&form(&code), MAC_B, 20).is_ok());
+
+        let action = serde_json::from_str(&format!(r#"{{"action":"end_session","mac":"{MAC_B}","revoke_coupon":true}}"#)).unwrap();
+        store.apply(action, 30).unwrap();
+        assert!(matches!(store.redeem(&form(&code), "aa:bb:cc:dd:ee:ff", 40), Err(E::CouponUsedUp)));
+        assert!(store.allowed_macs(40).is_empty());
+        assert_eq!(store.views(40).1[0].state, SessionState::SignedOut);
     }
 
     #[test]

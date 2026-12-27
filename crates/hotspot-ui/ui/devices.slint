@@ -104,9 +104,9 @@ export component ClientRow inherits Rectangle {
         }
     }
     menu := PopupWindow {
-        x: root.width - 200px;
+        x: root.width - 230px;
         y: 12px + 44px + 4px;
-        width: 200px;
+        width: 230px;
         Rectangle {
             background: Theme.surface;
             border-width: 1px;
@@ -142,9 +142,15 @@ export component ClientRow inherits Rectangle {
                     clicked => { AppState.open-dialog(Dialog.speed-limit, root.client.mac); }
                 }
                 if root.client.portal-name != "": PopupItem {
-                    text: "End portal session";
+                    text: "Sign out";
                     icon: @image-url("icons/x.svg");
-                    clicked => { AppState.end-session(root.client.mac); }
+                    clicked => { AppState.end-session(root.client.mac, false); }
+                }
+                if root.client.portal-name != "": PopupItem {
+                    text: "Sign out, revoke coupon";
+                    icon: @image-url("icons/x.svg");
+                    danger: true;
+                    clicked => { AppState.end-session(root.client.mac, true); }
                 }
                 if !root.client.blocked: PopupItem {
                     text: "Block device";
