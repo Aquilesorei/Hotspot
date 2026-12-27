@@ -131,6 +131,9 @@ The hotspot has to use the same channel as the upstream Wi-Fi.
   on it with `nmcli connection modify <name> 802-11-wireless.band bg`, then `nmcli connection up <name>`. Undo with
   `802-11-wireless.band ""`.
 
+If firewalld is reloaded (`firewall-cmd --reload`) while the hotspot runs, new devices may be unable to connect for up
+to 30 seconds, until the hotspot repairs its settings.
+
 ## Development
 
 ```bash

@@ -100,6 +100,8 @@ pub(crate) const PASSPHRASE_ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyzABCDEFGHJ
 
 // Timeouts and limits
 pub(crate) const TICK: Duration = Duration::from_secs(2);
+/// `firewall-cmd` takes about 0.1 s of CPU per call, too much for every tick.
+pub(crate) const ZONE_CHECK_EVERY: Duration = Duration::from_secs(30);
 pub(crate) const HOSTAPD_TIMEOUT: Duration = Duration::from_secs(10);
 /// Created by the dnsmasq package.
 pub(crate) const DNSMASQ_USER: &str = "dnsmasq";

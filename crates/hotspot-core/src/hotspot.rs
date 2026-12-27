@@ -20,7 +20,7 @@ use crate::network_backend::{NetworkBackend, NftRules, PortalRules};
 use crate::constants::{
     bin, AP_ENABLED, AP_IFACE as AP, AP_STA_CONNECTED, AP_STA_DISCONNECTED, AP_STA_PSK_MISMATCH, DNSMASQ_DHCP_TAG,
     DNSMASQ_LEASES, DNSMASQ_STARTUP, DOCKER_USER, FIREWALLD_ZONE as ZONE, GUEST_MINUTES, HOSTAPD_CONF, HOSTAPD_CTRL, SPEED_LIMIT_MBPS,
-    HOSTAPD_TIMEOUT, LOG_LINES, MAX_RESTARTS, PORTAL_LOCKOUT, PORTAL_MAX_FAILURES, PORTAL_PORT, PORTAL_SAVE_EVERY, USAGE_REPORT_EVERY, NAT_TABLE, RESTART_WINDOW, RUNTIME_DIR, STATE_FILE, TICK, UPLINK_LOSS_TICKS, FREQ_CHANGE_TICKS,
+    HOSTAPD_TIMEOUT, LOG_LINES, MAX_RESTARTS, PORTAL_LOCKOUT, PORTAL_MAX_FAILURES, PORTAL_PORT, PORTAL_SAVE_EVERY, USAGE_REPORT_EVERY, NAT_TABLE, RESTART_WINDOW, RUNTIME_DIR, STATE_FILE, TICK, UPLINK_LOSS_TICKS, FREQ_CHANGE_TICKS, ZONE_CHECK_EVERY,
 };
 use crate::portal_http::{PageInfo, PortalRequest, PortalServer};
 use crate::portal_store::{self, PortalAction, PortalStore, RegistrationInfo};
@@ -117,6 +117,8 @@ pub struct Hotspot<B: NetworkBackend> {
     portal_dir: PathBuf,
     restarts: Vec<Instant>,
     uplink_misses: u32,
+    /// `None` after each start: the next tick checks the firewalld zone.
+    zone_checked: Option<Instant>,
     /// Frequency where the card refused to run the AP: no retry until the uplink leaves it.
     refused_freq: Option<u32>,
     /// Tracks how many consecutive ticks reported a different uplink frequency;
@@ -152,6 +154,7 @@ impl<B: NetworkBackend> Hotspot<B> {
             portal_dir: portal_store::default_dir(),
             restarts: Vec::new(),
             uplink_misses: 0,
+            zone_checked: None,
             refused_freq: None,
             freq_change: None,
         }
@@ -179,6 +182,7 @@ impl<B: NetworkBackend> Hotspot<B> {
         match self.start_steps(p) {
             Ok(()) => {
                 self.state = HotspotState::Running;
+                self.zone_checked = None;
                 Ok(self.status())
             }
             Err(e) => {
@@ -791,7 +795,9 @@ impl<B: NetworkBackend> Hotspot<B> {
 
         let b = &self.backend;
         let st = self.run.as_mut().unwrap();
-        if let Some(zone) = &st.created.firewalld_zone {
+        let zone_check_due = self.zone_checked.is_none_or(|at| at.elapsed() >= ZONE_CHECK_EVERY);
+        if let Some(zone) = st.created.firewalld_zone.as_ref().filter(|_| zone_check_due) {
+            self.zone_checked = Some(Instant::now());
             if b.firewalld_running() && b.firewalld_zone_of(AP).as_deref() != Some(zone.as_str()) {
                 eprintln!("warning: {AP} is no longer in zone {zone} (firewall-cmd --reload?), reinstalling");
                 warn(b.firewalld_add_iface(zone, AP));
@@ -1676,6 +1682,33 @@ mod tests {
         h.backend().freq.set(2427);
         h.tick().unwrap();
         assert_eq!(h.status().state, HotspotState::Stopped);
+    }
+
+    #[test]
+    fn firewalld_zone_checked_after_each_start_then_every_30_s() {
+        let mut h = hotspot(Mock::new());
+        let leave_zone = |h: &Hotspot<Mock>| h.backend().w.borrow_mut().fw = false;
+        let in_zone = |h: &Hotspot<Mock>| h.backend().w.borrow().fw;
+        h.start(&profile()).unwrap();
+        leave_zone(&h);
+        h.tick().unwrap();
+        assert!(in_zone(&h));
+
+        leave_zone(&h);
+        h.backend().w.borrow_mut().nft = false;
+        h.tick().unwrap();
+        assert!(!in_zone(&h));
+        assert!(h.backend().w.borrow().nft, "the nft table is still checked on every tick");
+        h.zone_checked = Instant::now().checked_sub(ZONE_CHECK_EVERY);
+        h.tick().unwrap();
+        assert!(in_zone(&h));
+
+        lose_uplink(&mut h);
+        h.backend().freq.set(2427);
+        assert!(matches!(h.tick().unwrap(), Some(Event::UplinkRestored { .. })));
+        leave_zone(&h);
+        h.tick().unwrap();
+        assert!(in_zone(&h));
     }
 
     #[test]
