@@ -1,6 +1,6 @@
 mod daemon;
 
-use std::io::BufRead;
+use std::io::{BufRead, IsTerminal};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as Process;
@@ -43,12 +43,11 @@ enum Cmd {
 
     Stop,
 
+    /// Save a standard profile. Asks for the password, or reads it from stdin (one line)
     Add {
         name: String,
         #[arg(long)]
         ssid: String,
-        #[arg(long)]
-        passphrase: String,
     },
 
     List,
@@ -74,7 +73,8 @@ fn main() -> anyhow::Result<()> {
     }
 
     match cli.cmd {
-        Cmd::Add { name, ssid, passphrase } => {
+        Cmd::Add { name, ssid } => {
+            let passphrase = read_passphrase()?;
             let written = ProfileStore::store(&name, &ssid, &passphrase, path)?;
             println!("profile {name} saved to {}", written.display());
         }
@@ -110,6 +110,42 @@ fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Never an argument: those show in `ps` and in the shell history.
+fn read_passphrase() -> anyhow::Result<String> {
+    let mut stdin = std::io::stdin().lock();
+    if !stdin.is_terminal() {
+        return Ok(first_line(&mut stdin)?);
+    }
+    let mut ask = |prompt: &str| -> anyhow::Result<String> {
+        eprint!("{prompt}");
+        // ponytail: after Ctrl+C here, only the shell turns echo back on; use rpassword if one doesn't
+        echo(false)?;
+        let line = first_line(&mut stdin);
+        echo(true)?;
+        eprintln!();
+        Ok(line?)
+    };
+    let passphrase = ask("Password: ")?;
+    if ask("Password again: ")? != passphrase {
+        bail!("the passwords don't match");
+    }
+    Ok(passphrase)
+}
+
+fn echo(on: bool) -> anyhow::Result<()> {
+    let status = Process::new("stty").arg(if on { "echo" } else { "-echo" }).status().context("stty")?;
+    if !status.success() {
+        bail!("couldn't hide the password: pipe it to stdin instead");
+    }
+    Ok(())
+}
+
+fn first_line(input: &mut impl BufRead) -> std::io::Result<String> {
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).into())
 }
 
 fn start(profile: &str, path: Option<&Path>, json: bool) -> anyhow::Result<()> {
@@ -240,6 +276,15 @@ fn parse_text(line: &str) -> Result<Command, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn passphrase_comes_from_stdin_only() {
+        assert_eq!(first_line(&mut &b" a long password \r\nnext"[..]).unwrap(), " a long password ");
+        assert_eq!(first_line(&mut &b"no newline"[..]).unwrap(), "no newline");
+        let add = ["hotspot-cli", "add", "home", "--ssid", "MyHotspot"];
+        assert!(Cli::try_parse_from(add).is_ok());
+        assert!(Cli::try_parse_from(add.into_iter().chain(["--passphrase", "a long password"])).is_err());
+    }
 
     #[test]
     fn text_commands() {

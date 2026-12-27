@@ -85,13 +85,14 @@ meantime, and turning it off would cut their network. To turn it off yourself:
 
 ```bash
 hotspot-cli probe                                        # upstream Wi-Fi and card support
-hotspot-cli add home --ssid MyHotspot --passphrase 'a long password'
+hotspot-cli add home --ssid MyHotspot                    # asks for the password
 hotspot-cli list
 sudo hotspot-cli start --profile home
 sudo hotspot-cli stop
 ```
 
-`add` creates standard profiles only; create portal profiles in the app.
+`add` creates standard profiles only; create portal profiles in the app. In a script, give it the password on stdin:
+`hotspot-cli add home --ssid MyHotspot < password.txt`.
 
 While `start` runs, it accepts these commands:
 
