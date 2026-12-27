@@ -190,8 +190,12 @@ impl HotspotProfile {
             self.ssid,
             ctrl_dir.display()
         );
-        if self.kind == ProfileKind::Standard {
-            conf.push_str(&format!("wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase={}\n", self.passphrase));
+        match self.kind {
+            ProfileKind::Standard => {
+                conf.push_str(&format!("wpa=2\nwpa_key_mgmt=WPA-PSK\nrsn_pairwise=CCMP\nwpa_passphrase={}\n", self.passphrase))
+            }
+            // open network: strangers must not reach each other's devices
+            ProfileKind::Portal => conf.push_str("ap_isolate=1\n"),
         }
         if self.hidden {
             conf.push_str("ignore_broadcast_ssid=1\n");
@@ -400,8 +404,9 @@ mod tests {
         let portal = HotspotProfile::new_portal("cafe", "Cafe WiFi");
         assert!(portal.validate().is_ok());
         let conf = portal.hostapd_conf("ap0", 1, 2412, Path::new("/run/x/hostapd"));
-        assert!(!conf.contains("wpa") && conf.contains("ssid=Cafe WiFi\n"));
-        assert!(p("T", "motdepasse").hostapd_conf("ap0", 1, 2412, Path::new("/x")).contains("wpa=2\n"));
+        assert!(!conf.contains("wpa") && conf.contains("ssid=Cafe WiFi\n") && conf.contains("ap_isolate=1\n"));
+        let standard = p("T", "motdepasse").hostapd_conf("ap0", 1, 2412, Path::new("/x"));
+        assert!(standard.contains("wpa=2\n") && !standard.contains("ap_isolate"));
 
         assert!(HotspotProfile { passphrase: "motdepasse".into(), ..portal.clone() }.validate().is_err());
         assert!(HotspotProfile { portal: None, ..portal.clone() }.validate().is_err());

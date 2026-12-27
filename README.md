@@ -46,6 +46,7 @@ Portal coupons and sessions are stored in `/var/lib/hotspot/portal`. Names and p
 - **Internet**: yes, through the upstream Wi-Fi. On a portal network, only after entering a coupon.
 - **This computer**: only DHCP, DNS, ping and the portal page.
 - **Containers and virtual machines** on this computer: no, even on ports published by Docker.
+- **Each other**: yes on a standard network, no on a portal network.
 - **The upstream private network** (its router, other machines on it): yes, like internet access.
 
 ## Command line
