@@ -52,6 +52,22 @@ pub fn iw_info(out: &str) -> IwInfo {
     info
 }
 
+/// iw prints every byte outside of plain ASCII as `\xNN`, and a backslash as `\x5c`.
+fn unescape_ssid(s: &str) -> String {
+    let mut parts = s.split("\\x");
+    let mut bytes = parts.next().unwrap_or_default().as_bytes().to_vec();
+    for part in parts {
+        match part.get(..2).and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+            Some(byte) => {
+                bytes.push(byte);
+                bytes.extend(&part.as_bytes()[2..]);
+            }
+            None => bytes.extend(format!("\\x{part}").as_bytes()),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 pub fn iw_link(out: &str) -> Option<(Option<String>, Option<String>)> {
     if out.trim_start().starts_with("Not connected") {
         return None;
@@ -60,7 +76,7 @@ pub fn iw_link(out: &str) -> Option<(Option<String>, Option<String>)> {
     let mut bssid = None;
     for l in out.lines().map(str::trim) {
         if let Some(s) = l.strip_prefix("SSID: ") {
-            ssid = Some(s.to_string());
+            ssid = Some(unescape_ssid(s));
         } else if let Some(s) = l.strip_prefix("Connected to ") {
             bssid = s.split_whitespace().next().map(str::to_string);
         }
@@ -223,6 +239,16 @@ Wiphy phy0
         assert_eq!(i.adapter, Some(WifiAdapter::new("phy0")));
         assert_eq!(i.channel, Some((4, 2427, Some(20))));
         assert_eq!(iw_info(IW_INFO_DOWN).channel, None);
+    }
+
+    #[test]
+    fn network_names_outside_ascii() {
+        let ssid = |s: &str| iw_link(&format!("Connected to 00:00:5e:00:53:03 (on wlo1)\n\tSSID: {s}\n")).unwrap().0.unwrap();
+        assert_eq!(ssid(r"Dried mango \xf0\x9f\xa5\xad"), "Dried mango 🥭");
+        assert_eq!(ssid(r"Caf\xc3\xa9 1"), "Café 1");
+        assert_eq!(ssid(r"a\x5cx41"), r"a\x41"); // a real backslash isn't decoded twice
+        assert_eq!(ssid(r"\xff\xzz\xé"), "\u{fffd}\\xzz\\xé");
+        assert_eq!(ssid("HomeWiFi"), "HomeWiFi");
     }
 
     #[test]

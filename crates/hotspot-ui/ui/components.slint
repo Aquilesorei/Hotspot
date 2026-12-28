@@ -262,6 +262,7 @@ export component LabeledValue inherits VerticalLayout {
     }
     Text {
         text: root.value;
+        overflow: elide;
         color: Theme.text;
         font-size: Theme.body;
         font-weight: 600;

@@ -163,27 +163,23 @@ export component UpstreamCard inherits Card {
             }
             Rectangle { }
         }
-        GridLayout {
+        LabeledValue {
+            label: "Network";
+            value: AppState.upstream.connected ? AppState.upstream.ssid : "Not connected";
+        }
+        HorizontalLayout {
             spacing: 12px;
-            Row {
-                LabeledValue {
-                    label: "Network";
-                    value: AppState.upstream.connected ? AppState.upstream.ssid : "Not connected";
-                }
-                LabeledValue {
-                    label: "Interface";
-                    value: AppState.upstream.iface != "" ? AppState.upstream.iface : "None";
-                }
+            LabeledValue {
+                label: "Interface";
+                value: AppState.upstream.iface != "" ? AppState.upstream.iface : "None";
             }
-            Row {
-                LabeledValue {
-                    label: "Channel";
-                    value: AppState.upstream.connected ? "\{AppState.upstream.channel} (\{AppState.upstream.freq-mhz} MHz)" : "None";
-                }
-                LabeledValue {
-                    label: "Band";
-                    value: AppState.upstream.connected ? AppState.upstream.band : "None";
-                }
+            LabeledValue {
+                label: "Channel";
+                value: AppState.upstream.connected ? "\{AppState.upstream.channel} (\{AppState.upstream.freq-mhz} MHz)" : "None";
+            }
+            LabeledValue {
+                label: "Band";
+                value: AppState.upstream.connected ? AppState.upstream.band : "None";
             }
         }
         if AppState.upstream.connected: Text {
