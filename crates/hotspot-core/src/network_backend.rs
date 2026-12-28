@@ -29,6 +29,9 @@ pub struct PortalRules {
 pub trait NetworkBackend {
     fn detect_wifi_iface(&self) -> Result<String>;
     fn uplink_info(&self, iface: &str) -> Result<UplinkInfo>;
+    /// `UplinkNotConnected` until NetworkManager is done, IP address included. `uplink_info`
+    /// succeeds earlier, as soon as the card has joined the network.
+    fn uplink_ready(&self, iface: &str) -> Result<()>;
     fn adapter_caps(&self, adapter: &WifiAdapter) -> Result<PhyCaps>;
 
     fn ensure_unmanaged_conf(&self) -> Result<()>;

@@ -195,6 +195,11 @@ fn dnsmasq_args(a: &DnsmasqArgs, group: &str) -> Vec<String> {
     args
 }
 
+fn nm_connection(iface: &str) -> Result<Option<String>> {
+    let out = run_ok(bin::NMCLI, &["-t", "-f", "GENERAL.STATE,GENERAL.CONNECTION", "device", "show", iface])?;
+    nm_active_connection(iface, &out.stdout)
+}
+
 /// `UplinkNotConnected` only when NetworkManager says so: the caller tears the hotspot down on it.
 fn nm_active_connection(iface: &str, nmcli_output: &str) -> Result<Option<String>> {
     match parse::nm_device_info(nmcli_output) {
@@ -226,10 +231,7 @@ impl NetworkBackend for SystemBackend {
         let (ssid, bssid) = match (info.channel, link) {
             (Some(_), Some(pair)) => pair,
             // background scans in AP+STA mode make iw report a lost connection for a moment
-            _ => {
-                let out = run_ok(bin::NMCLI, &["-t", "-f", "GENERAL.STATE,GENERAL.CONNECTION", "device", "show", iface])?;
-                (nm_active_connection(iface, &out.stdout)?, None)
-            }
+            _ => (nm_connection(iface)?, None),
         };
         let (channel, freq_mhz, width_mhz) = info.channel.ok_or_else(|| {
             HotspotError::command(format!("iw dev {iface} info"), "no channel, but NetworkManager says connected")
@@ -246,6 +248,10 @@ impl NetworkBackend for SystemBackend {
             ssid,
             bssid,
         })
+    }
+
+    fn uplink_ready(&self, iface: &str) -> Result<()> {
+        nm_connection(iface).map(drop)
     }
 
     fn adapter_caps(&self, adapter: &WifiAdapter) -> Result<PhyCaps> {
@@ -528,7 +534,7 @@ mod tests {
     fn uplink_is_lost_only_when_network_manager_says_so() {
         let connected = nm_active_connection("wlo1", "GENERAL.STATE:100 (connected)\nGENERAL.CONNECTION:HomeWiFi\n");
         assert_eq!(connected.unwrap().as_deref(), Some("HomeWiFi"));
-        for state in ["30 (disconnected)", "50 (connecting (configuring))"] {
+        for state in ["30 (disconnected)", "50 (connecting (configuring))", "70 (connecting (getting IP configuration))"] {
             let out = format!("GENERAL.STATE:{state}\nGENERAL.CONNECTION:--\n");
             assert!(matches!(nm_active_connection("wlo1", &out), Err(HotspotError::UplinkNotConnected(_))));
         }

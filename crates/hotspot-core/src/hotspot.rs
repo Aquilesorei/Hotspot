@@ -199,6 +199,8 @@ impl<B: NetworkBackend> Hotspot<B> {
     fn start_steps(&mut self, p: &HotspotProfile) -> Result<()> {
         let iface = self.backend.detect_wifi_iface()?;
         let up = self.backend.uplink_info(&iface)?;
+        // creating ap0 while the uplink is still getting its address can make that fail
+        self.backend.uplink_ready(&iface)?;
         let caps = self.backend.adapter_caps(&up.wifi_adapter)?;
         // by frequency: 6 GHz channel numbers overlap with 2.4 GHz ones
         let restricted = match caps.channels.iter().find(|c| c.freq_mhz == up.freq_mhz).map(|c| c.class()) {
@@ -956,6 +958,9 @@ impl<B: NetworkBackend> Hotspot<B> {
         if self.refused_freq == Some(up.freq_mhz) {
             return Ok(None);
         }
+        if self.backend.uplink_ready(&up.iface).is_err() {
+            return Ok(None);
+        }
         let p = self.profile.clone().expect("profile is known while waiting");
         self.teardown();
         let Err(e) = self.start(&p) else {
@@ -1284,6 +1289,7 @@ mod tests {
         fail: Cell<Option<&'static str>>,
         freq: Cell<u32>, // 0 = uplink not connected
         iw_fails: Cell<bool>,
+        getting_address: Cell<bool>,
         routes: RefCell<Vec<(Ipv4Net, String)>>,
         arp: RefCell<HashMap<String, String>>,
         ip_forward: Cell<bool>, // not in World: it outlives the hotspot
@@ -1294,7 +1300,7 @@ mod tests {
 
     impl Mock {
         fn new() -> Self {
-            Self { calls: RefCell::default(), w: RefCell::default(), fail: Cell::new(None), freq: Cell::new(2427), iw_fails: Cell::new(false), routes: RefCell::default(), arp: RefCell::default(), ip_forward: Cell::new(false), docker: Some(true), blocked: true, running: false }
+            Self { calls: RefCell::default(), w: RefCell::default(), fail: Cell::new(None), freq: Cell::new(2427), iw_fails: Cell::new(false), getting_address: Cell::new(false), routes: RefCell::default(), arp: RefCell::default(), ip_forward: Cell::new(false), docker: Some(true), blocked: true, running: false }
         }
         fn failing(step: &'static str) -> Self {
             Self { fail: Cell::new(Some(step)), ..Self::new() }
@@ -1333,6 +1339,12 @@ mod tests {
                 ssid: Some("PhoneWiFi".into()),
                 bssid: None,
             })
+        }
+        fn uplink_ready(&self, iface: &str) -> Result<()> {
+            if self.getting_address.get() {
+                return Err(HotspotError::UplinkNotConnected(iface.into()));
+            }
+            Ok(())
         }
         fn adapter_caps(&self, _: &WifiAdapter) -> Result<PhyCaps> {
             self.hit("adapter_caps")?;
@@ -1818,6 +1830,28 @@ mod tests {
             assert_eq!(h.tick().unwrap(), None);
         }
         assert_eq!(h.status().state, HotspotState::Running);
+    }
+
+    #[test]
+    fn nothing_starts_while_the_uplink_gets_its_address() {
+        let mut h = hotspot(Mock::new());
+        h.backend().getting_address.set(true);
+        assert!(matches!(h.start(&profile()), Err(HotspotError::UplinkNotConnected(_))));
+        assert_eq!(*h.backend().w.borrow(), World::default());
+
+        h.backend().getting_address.set(false);
+        h.start(&profile()).unwrap();
+        lose_uplink(&mut h);
+        h.backend().freq.set(2427);
+        h.backend().getting_address.set(true);
+        for _ in 0..MAX_RESTARTS * 2 {
+            assert_eq!(h.tick().unwrap(), None);
+        }
+        assert_eq!(h.status().state, HotspotState::WaitingUplink);
+        assert_eq!(*h.backend().w.borrow(), World::default());
+
+        h.backend().getting_address.set(false);
+        assert!(matches!(h.tick().unwrap(), Some(Event::UplinkRestored { channel: 4, .. })));
     }
 
     #[test]
